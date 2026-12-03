@@ -101,3 +101,6 @@ class FakeBot:
 
     async def send_message(self, chat_id, text, **kw):
         self.messages.append((chat_id, text))
+
+    async def send_sticker(self, chat_id, sticker, **kw):
+        self.messages.append((chat_id, f"<sticker {sticker}>"))

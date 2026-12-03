@@ -198,7 +198,8 @@ def build(cfg: Config, bot: Bot, store: Store) -> tuple[Dispatcher, Hoover]:
         if store.is_seen(job["uid"]):
             await msg.reply("Already got that one 👌")
             return
-        hoover.enqueue(with_origin(job, src, private=msg.chat.type == "private"))
+        hoover.enqueue(with_origin(job, src, private=msg.chat.type == "private",
+                                   send_result=True, reply_to=msg.message_id))
         await msg.react([_emoji("👀")])
 
     @dp.message(Command("grab"))

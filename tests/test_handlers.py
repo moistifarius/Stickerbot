@@ -191,3 +191,17 @@ def test_undo_and_remove(tmp_path):
     assert not t.store.is_seen("c") and not t.store.is_seen("a")
     assert any("Removed the last sticker" in x for x in t.bot.texts())
     assert any("Removed 🗑" in x for x in t.bot.texts())
+
+
+def test_steal_sticker_replies_with_new_sticker(tmp_path):
+    t = H(tmp_path)
+
+    async def go():
+        await t.h.start()
+        await t.send(t.msg(user=FRIEND, text="/steal", reply=t.msg(user=RANDO, **t.sticker("zz", "theirs"))))
+        await t.drain()
+
+    run(go())
+    sent = [m for n, m in t.bot.sent if n == "SendSticker"]
+    assert len(sent) == 1
+    assert sent[0].chat_id == -100 and sent[0].reply_parameters.message_id is not None

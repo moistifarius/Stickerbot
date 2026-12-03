@@ -305,3 +305,43 @@ def test_stale_listing_does_not_record_wrong_sticker_for_undo(tmp_path):
     last = e.store.last_sticker()
     assert last["source_uid"] == "su2" and last["pack_file_id"] == ""
     assert first != ""
+
+
+def test_steal_result_sends_new_sticker_back(tmp_path):
+    e = Env(tmp_path)
+
+    async def go():
+        await e.start()
+        await e.feed(e.sticker(1, send_result=True, reply_to=77))
+
+    run(go())
+    new_fid = e.bot.sets["stickies_1_by_hooverbot"]["stickers"][0].file_id
+    assert (-100, f"<sticker {new_fid}>") in e.bot.messages
+
+
+def test_steal_result_falls_back_to_link_when_file_id_unknown(tmp_path):
+    from aiogram.exceptions import TelegramNetworkError
+    from aiogram.methods import GetMe
+    e = Env(tmp_path)
+
+    async def go():
+        await e.start()
+        await e.feed(e.sticker(1))
+        e.bot.fail_next["get_sticker_set"] = [TelegramNetworkError(GetMe(), "boom")] * 6
+        await e.feed(e.sticker(2, send_result=True))
+
+    run(go())
+    assert any("t.me/addstickers/stickies_1_by_hooverbot" in m[1] and m[1].startswith("Added") for m in e.bot.messages)
+
+
+def test_steal_failure_explains_even_in_group(tmp_path):
+    e = Env(tmp_path)
+
+    async def go():
+        await e.start()
+        await e.feed(e.sticker(1))
+        e.bot.fail_next["add"] = [bad("SOMETHING_WEIRD")]
+        await e.feed(e.sticker(2, send_result=True))
+
+    run(go())
+    assert any("Couldn't add that one" in m[1] and "SOMETHING_WEIRD" in m[1] for m in e.bot.messages)

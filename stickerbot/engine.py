@@ -30,7 +30,7 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
     TelegramServerError,
 )
-from aiogram.types import BufferedInputFile, InputSticker, ReactionTypeEmoji
+from aiogram.types import BufferedInputFile, InputSticker, ReactionTypeEmoji, ReplyParameters
 
 from . import media
 from .config import Config
@@ -379,6 +379,8 @@ class Hoover:
             self.store.record_sticker(uid, placed.pack, file_id, pack_uid)
             if placed.created:
                 await self._announce_pack(placed.pack, job)
+            job["_pack"] = placed.pack
+            job["_new_file_id"] = file_id
             return OK, placed.pack
         raise Permanent(last_err or "gave up")
 
@@ -440,13 +442,28 @@ class Hoover:
                 ), "react")
             except Exception as e:  # noqa: BLE001 — message deleted, reactions off, etc.
                 log.debug("Reaction failed: %s", e)
-        if chat and outcome == FAIL and job.get("private"):
+        if chat and outcome == OK and job.get("send_result"):
+            await self._send_result(chat, job)
+        if chat and outcome == FAIL and (job.get("private") or job.get("send_result")):
             await self._say(chat, f"Couldn't add that one: <code>{html.escape(detail[:300])}</code>")
         if chat and outcome == OK and job.get("troll") and self.cfg.luke_id \
                 and random.random() < self.cfg.troll_chance:
             await self._say(chat, random.choice(TROLLS).format(luke=self.cfg.luke_id))
         if job.get("batch"):
             await self._batch_progress(job["batch"], outcome)
+
+    async def _send_result(self, chat: int, job: dict) -> None:
+        """Send the freshly added sticker back (used by /steal)."""
+        fid, pack = job.get("_new_file_id"), job.get("_pack", "")
+        reply = ReplyParameters(message_id=job["reply_to"], allow_sending_without_reply=True) \
+            if job.get("reply_to") else None
+        if fid:
+            try:
+                await self.tg(lambda: self.bot.send_sticker(chat, sticker=fid, reply_parameters=reply), "send_sticker")
+                return
+            except Exception as e:  # noqa: BLE001
+                log.warning("send_sticker failed: %s", e)
+        await self._say(chat, f"Added 👉 https://t.me/addstickers/{pack}")
 
     async def _say(self, chat: int, text: str) -> None:
         try:
