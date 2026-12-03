@@ -43,6 +43,9 @@ def install(token: str | None = None) -> None:
             red = redact(msg)
             if red != msg:
                 rec.msg, rec.args = red, None
+            if rec.exc_info and rec.exc_info[0] is not None and not rec.exc_text:
+                # pre-render the traceback (formatters reuse exc_text), masked, so every handler is covered
+                rec.exc_text = redact(logging.Formatter().formatException(rec.exc_info))
         except Exception:  # noqa: BLE001 - never break logging
             pass
         return rec

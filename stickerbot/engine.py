@@ -324,7 +324,8 @@ class Hoover:
             if job["media"] in ("photo", "image"):
                 body, fname = media.to_static(data)
             else:
-                body, fname = await media.to_video(data, job.get("suffix") or ".mp4"), "sticker.webm"
+                body = await media.to_video(data, job.get("suffix") or ".mp4", start=ctx.clip_start)
+                fname = "sticker.webm"
         except media.ConversionError as e:
             raise Permanent(f"conversion failed: {e}") from e
         return InputSticker(sticker=BufferedInputFile(body, fname), format=ctx.fmt, emoji_list=ctx.emoji_list, **kw), body
@@ -539,9 +540,10 @@ class Hoover:
         if ctx.data is not None:
             ctx.sha256 = sha256_of(ctx.data)
             if ctx.kind == "sticker":
-                v = self._sha_verdict(ctx.sha256, uid, force)
+                v, again = self._sha_verdict(ctx.sha256, uid, force)
                 if v:
                     return v
+                revive = revive or again
         verdict = await self.hooks.identify(ctx)
         if verdict is not None:
             if verdict.kind == "same":
@@ -561,9 +563,10 @@ class Hoover:
             try:
                 inp, final = await self._prepare(ctx, upload)
                 if ctx.kind == "media" and final is not None:
-                    v = self._sha_verdict(sha256_of(final), uid, force)
+                    v, again = self._sha_verdict(sha256_of(final), uid, force)
                     if v:
                         return v
+                    revive = revive or again
                 placed = await self.place(inp)
             except media.ConversionError as e:
                 raise Permanent(f"conversion failed: {e}") from e
@@ -598,17 +601,18 @@ class Hoover:
             return OK, placed.pack
         raise Permanent(last_err or "gave up")
 
-    def _sha_verdict(self, sha: str, uid: str, force: bool) -> tuple[str, str] | None:
+    def _sha_verdict(self, sha: str, uid: str, force: bool) -> tuple[tuple[str, str] | None, int | None]:
+        """(outcome to stop with | None, removed row to revive | None) for a file we already hold."""
         r = self._sha_row(sha)
         if r is None:
-            return None
+            return None, None
         if r["status"] == "active":
             self.store.link_uids(r["id"], aliases=[uid])
             self.store.mark_seen(uid)
-            return DUP, f"same file as #{r['id']}"
+            return (DUP, f"same file as #{r['id']}"), None
         if not force:
-            return BLOCKED, "the same file was removed earlier (use /steal to bring it back)"
-        return None
+            return (BLOCKED, "the same file was removed earlier (use /steal to bring it back)"), None
+        return None, r["id"]   # forced: bring that removed row back instead of making a twin
 
     async def _archive(self, rid: int, data: bytes | None, ctx: Ctx) -> None:
         """Write the sticker as added to the archive (best effort: the add already happened)."""
@@ -943,11 +947,11 @@ class Hoover:
             sset = await self._get_set(pack)
             for p in pend:
                 row = self.store.sticker(p["sticker_id"])
-                if row is not None and sset is not None and len(sset.stickers) > 1:
+                if row is not None and sset is not None:
+                    if len(sset.stickers) <= 1:
+                        return   # still the pack's only sticker: wait for another add
                     await self._delete_from_listing(row, sset)
                     sset = await self._get_set(pack)
-                if sset is not None and len(sset.stickers) <= 1:
-                    return
                 self.store.db.execute("DELETE FROM pending_deletes WHERE sticker_id=?", (p["sticker_id"],))
         except Exception as e:  # noqa: BLE001 - try again after the next add
             log.warning("Deferred delete in %s failed: %s", pack, redact(str(e)))
