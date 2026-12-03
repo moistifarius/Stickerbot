@@ -84,3 +84,20 @@ def test_garbage_raises():
 def test_odd_size_video():
     src = ff("-f", "lavfi", "-i", "testsrc2=size=500x333:rate=25:duration=2", "-c:v", "libx264", ".mp4")
     check_video_sticker(asyncio.run(media.to_video(src, ".mp4")))
+
+
+def test_start_offset_skips_the_beginning_of_a_clip():
+    src = ff("-f", "lavfi", "-i", "testsrc2=size=480x480:rate=24:duration=8", "-c:v", "libx264", ".mp4")
+    out = asyncio.run(media.to_video(src, ".mp4", start=4.5))
+    check_video_sticker(out)
+    # 8 s clip, 4.5 s skipped: ~3.5 s remain, so it is NOT sped up or trimmed to a different length
+    dur = asyncio.run(media.probe(__import__("pathlib").Path(_write(out))))[0]
+    assert 2.5 < dur <= 3.1
+
+
+def _write(data):
+    import tempfile
+    f = tempfile.NamedTemporaryFile(suffix=".webm", delete=False)
+    f.write(data)
+    f.close()
+    return f.name

@@ -109,14 +109,17 @@ async def probe(path: Path) -> tuple[float, float, int, int]:
 _LADDER = [(30, "700k"), (36, "450k"), (42, "300k"), (48, "180k"), (55, "110k"), (63, "60k")]
 
 
-async def to_video(data: bytes, suffix: str = ".mp4") -> bytes:
-    """Return bytes of a valid video sticker (.webm VP9)."""
+async def to_video(data: bytes, suffix: str = ".mp4", start: float | None = None) -> bytes:
+    """Return bytes of a valid video sticker (.webm VP9). `start` (seconds) skips the beginning of the clip."""
     with tempfile.TemporaryDirectory(prefix="stk") as td:
         src = Path(td) / f"in{suffix if suffix.startswith('.') else '.' + suffix}"
         src.write_bytes(data)
         dur, fps, w, h = await probe(src)
         if not w or not h:
             raise ConversionError("video has no size")
+        start = max(0.0, float(start)) if start else 0.0
+        if start:
+            dur = max(0.1, dur - start)
 
         filters = []
         if dur > VIDEO_MAX_SECONDS and dur <= VIDEO_MAX_SECONDS * SPEEDUP_LIMIT:
@@ -130,7 +133,7 @@ async def to_video(data: bytes, suffix: str = ".mp4") -> bytes:
         last_size = 0
         for crf, rate in _LADDER:
             rc, _, err = await _run(
-                "ffmpeg", "-y", "-v", "error", "-i", str(src),
+                "ffmpeg", "-y", "-v", "error", *(["-ss", f"{start:.3f}"] if start else []), "-i", str(src),
                 "-vf", ",".join(filters), "-t", f"{VIDEO_MAX_SECONDS}",
                 "-an", "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
                 "-crf", str(crf), "-b:v", rate, "-maxrate", rate,
