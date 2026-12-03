@@ -196,3 +196,13 @@ def test_allowed_updates_and_unmatched_updates_are_answered(tmp_path):
     assert len(t.fake.inline_answers) == 1 and t.fake.inline_answers[0][1] == []
     assert any("Removed from the friend group" in x for x in t.bot.texts())
     assert set(t.dp.resolve_used_update_types()) <= set(ALLOWED_UPDATES)
+
+
+def test_config_from_env_reads_the_v22_settings():
+    from stickerbot.config import Config
+    c = Config.from_env({"BOT_TOKEN": "x", "OWNER_ID": "1", "GROUP_ID": "-1001", "TRUST_MEMBERS": "1",
+                         "ARCHIVE_DIR": "/data/a", "FEATURES_DISABLED": "gallery, quote", "DEMO": "5"})
+    assert c.group_id == -1001 and c.trust_members and str(c.archive_dir) == "/data/a"
+    assert c.features_disabled == {"gallery", "quote"} and c.env("DEMO", 0, int) == 5
+    d = Config.from_env({"BOT_TOKEN": "x", "OWNER_ID": "1"})
+    assert d.group_id is None and not d.trust_members and str(d.archive_dir) == "/data/archive"
