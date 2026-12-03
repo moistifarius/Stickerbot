@@ -8,6 +8,11 @@ Design notes
 * One worker, strictly sequential: no races over "which pack is current".
 * Flood control (RetryAfter) is waited out, network errors back off, and the job
   stays in SQLite until it has a definite outcome, so restarts lose nothing.
+* Look-first: add/create are NEVER blindly resent after a network error/5xx/timeout (the request may
+  have been applied). The pack is re-read first and the request is resent only if there is no trace of
+  it. Edits (keywords, emoji, title, thumbnail, position) are idempotent and simply retried (`tg`).
+* Jobs are rows with an `op`: "add" (a sticker, handled by `process`) or any op a feature registered
+  with `Hoover.register_op` (payload -> (outcome, detail)). Background work (priority >= BULK) is paced.
 """
 from __future__ import annotations
 
@@ -18,7 +23,6 @@ import json
 import logging
 import random
 import re
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -32,9 +36,15 @@ from aiogram.exceptions import (
 )
 from aiogram.types import BufferedInputFile, InputSticker, ReactionTypeEmoji, ReplyParameters
 
-from . import media
+from . import errors, media
+from .archive import Archive, sha256_of
+from .catalog import Catalog, fmt_of
+from .clock import Clock
 from .config import Config
-from .store import Store
+from .hooks import Ctx, Hooks
+from .keywords import telegram_emoji_list
+from .redact import redact
+from .store import BULK, Store
 
 log = logging.getLogger("stickerbot")
 
@@ -45,42 +55,37 @@ TROLLS = [
     "Luke, buddy, this is what procrastination looks like in JSON.",
 ]
 
-OK, DUP, FAIL = "ok", "dup", "fail"
-REACTIONS = {OK: "👍", DUP: "👌", FAIL: "👎"}
+OK, DUP, FAIL, BLOCKED, SKIPPED = "ok", "dup", "fail", "blocked", "skipped"
+REACTIONS = {OK: "👍", DUP: "👌", FAIL: "👎", BLOCKED: "🙈"}
+OUTCOMES = (OK, DUP, FAIL, BLOCKED, SKIPPED)
 
 MAX_FILE_BYTES = 20 * 1024 * 1024  # Bot API download limit
+BULK_PACE = 1.0                    # seconds between background jobs (backfill)
+OWNER_RETRY = 300                  # seconds between retries while the owner has not pressed Start
 
 
 class Transient(Exception):
     """Temporary failure (network / Telegram 5xx); retry the job later."""
 
 
+class OwnerUnreachable(Transient):
+    """The owner never pressed Start (or blocked the bot): jobs stay queued and retry slowly."""
+
+
 class Permanent(Exception):
     """This job can never succeed; report and drop it."""
 
 
-def _has(msg: str, *needles: str) -> bool:
-    m = msg.upper()
-    return any(n in m for n in needles)
+class Ambiguous(Exception):
+    """A mutation got no answer: it may or may not have been applied."""
 
 
-def is_full_error(msg: str) -> bool:
-    return _has(msg, "TOO_MUCH", "TOO_MANY", "STICKERSET_FULL", "STICKERS_TOO")
-
-
-def is_missing_set_error(msg: str) -> bool:
-    return _has(msg, "STICKERSET_INVALID", "STICKERSET_NOT_FOUND", "STICKER_SET_INVALID")
-
-
-def is_file_error(msg: str) -> bool:
-    return _has(
-        msg, "FILE", "STICKER_PNG", "STICKER_VIDEO", "STICKER_TGS", "DIMENSIONS",
-        "IDENTIFIER", "WEBM", "IMAGE_PROCESS", "STICKER_INVALID", "STICKER_GIF",
-    )
-
-
-def is_emoji_error(msg: str) -> bool:
-    return _has(msg, "EMOJI")
+# kept as thin wrappers: the matching lives in errors.py
+_has = errors.has
+is_full_error = errors.is_full
+is_missing_set_error = errors.is_missing_set
+is_file_error = errors.is_file_error
+is_emoji_error = errors.is_emoji_error
 
 
 def clean(txt: str) -> str:
@@ -116,20 +121,47 @@ class Placed:
     count: int
 
 
+OpHandler = Callable[[dict], Awaitable[tuple[str, str]]]
+
+
 class Hoover:
-    def __init__(self, bot: Any, cfg: Config, store: Store, sleep: Callable[[float], Awaitable] = asyncio.sleep):
+    def __init__(self, bot: Any, cfg: Config, store: Store, sleep: Callable[[float], Awaitable] = asyncio.sleep,
+                 hooks: Hooks | None = None, clock: Clock | None = None):
         self.bot = bot
         self.cfg = cfg
         self.store = store
+        if clock is not None:
+            store.clock = clock
         self.sleep = sleep
+        self.hooks = hooks or Hooks()
         self.wake = asyncio.Event()
         self.bot_username = ""
-        self.stats = {"ok": 0, "dup": 0, "fail": 0, "flood_waits": 0, "last_error": ""}
-        self.started = time.time()
+        self.stats = {"ok": 0, "dup": 0, "fail": 0, "blocked": 0, "skipped": 0,
+                      "bg_ok": 0, "bg_fail": 0, "flood_waits": 0, "last_error": ""}
+        self.started = self.now()
+        self.archive = Archive(cfg.archive_dir)
+        self.catalog = Catalog(self)
+        self.ops: dict[str, tuple[OpHandler, int]] = {}
+        self.register_op("backfill", self._op_backfill, BULK)
+        self._bulk_after = 0.0
+        # injection points the App replaces (silent sends, validated reactions, noise rule)
+        self.guards: list[Callable[[dict, Any], Awaitable[str | None]]] = []
+        self.react_fn: Callable[..., Awaitable] | None = None
+        self.say_fn: Callable[..., Awaitable] | None = None
+        self.explain_fn: Callable[..., Awaitable] | None = None
+        self.alert_fn: Callable[..., Awaitable] | None = None
+
+    def now(self) -> float:
+        return self.store.now()
 
     # ------------------------------------------------------------------ calls
-    async def tg(self, make: Callable[[], Awaitable], what: str = "call") -> Any:
-        """Run a Telegram call, waiting out flood control and retrying blips."""
+    async def tg(self, make: Callable[[], Awaitable], what: str = "call", *, retry_net: bool = True) -> Any:
+        """Run a Telegram call, waiting out flood control.
+
+        retry_net=True (default; reads and idempotent edits): network errors / 5xx / timeouts are
+        retried with backoff. retry_net=False (add/create): such an error raises Ambiguous instead,
+        because the request may have been applied; the caller looks before it resends.
+        """
         net_tries = 0
         flood_tries = 0
         while True:
@@ -139,17 +171,28 @@ class Hoover:
                 flood_tries += 1
                 self.stats["flood_waits"] += 1
                 wait = float(e.retry_after) + 0.5
-                log.warning("Flood control on %s: waiting %.0fs (try %d)", what, wait, flood_tries)
+                log.warning("Flood control on %s: retry_after=%ss, waiting %.1fs (try %d)",
+                            what, e.retry_after, wait, flood_tries)
                 if flood_tries > 30:
                     raise Transient(f"flood control persisted on {what}") from e
                 await self.sleep(wait)
             except (TelegramNetworkError, TelegramServerError, asyncio.TimeoutError) as e:
+                if not retry_net:
+                    raise Ambiguous(f"{what}: {e}") from e
                 net_tries += 1
                 if net_tries > 5:
                     raise Transient(f"{what}: {e}") from e
                 wait = 2 ** net_tries
                 log.warning("%s failed (%s); retry in %ss", what, e, wait)
                 await self.sleep(wait)
+
+    edit = tg  # edits are idempotent: same policy as reads
+
+    # -------------------------------------------------------------- registry
+    def register_op(self, kind: str, handler: OpHandler, priority: int = 0) -> None:
+        if kind == "add":
+            raise ValueError("'add' is the built-in sticker job")
+        self.ops[kind] = (handler, priority)
 
     # -------------------------------------------------------------- startup
     async def start(self) -> None:
@@ -187,7 +230,7 @@ class Hoover:
         return int(m.group(1)) if m else None
 
     async def discover(self) -> None:
-        """Find our existing packs on Telegram and load their stickers into dedup."""
+        """Find our existing packs on Telegram, load their stickers into dedup and import the catalogue."""
         found: dict[str, Any] = {}
         misses, i = 0, 1
         # probe sequential names; tolerate gaps
@@ -213,12 +256,16 @@ class Hoover:
                 found[name] = sset
 
         for name, sset in found.items():
-            idx = self._index_of(name) or (self.store.max_index() + 1)
+            idx = self._index_of(name) or self.store.next_pack_index()
             n = len(sset.stickers)
             self.store.upsert_pack(name, idx, sset.title, n, n >= self.cfg.pack_limit)
             self.store.mark_seen(*(s.file_unique_id for s in sset.stickers))
         log.info("Discovered %d own packs: %s", len(found),
                  ", ".join(f"{n}({len(s.stickers)})" for n, s in sorted(found.items())) or "none")
+        try:
+            self.catalog.import_packs(found)
+        except Exception:  # noqa: BLE001 - the catalogue is secondary; hoovering must still start
+            log.exception("Catalogue import failed")
 
         for name in self.cfg.extra_packs:
             sset = await self._get_set(name)
@@ -237,38 +284,82 @@ class Hoover:
         await self.tg(lambda: self.bot.download_file(f.file_path, destination=buf), "download")
         return buf.getvalue()
 
-    async def build_input(self, job: dict, upload: bool, emoji: str) -> InputSticker:
-        kind = job["kind"]
-        emoji_list = [emoji]
-        if kind == "sticker":
-            fmt = job["format"]
+    async def source_title(self, set_name: str | None) -> str | None:
+        """Title of the pack a sticker came from; one lookup per pack (cached, failures ignored)."""
+        if not set_name or set_name in self.store.pack_names():
+            return None
+        row = self.store.db.execute("SELECT * FROM set_titles WHERE name=?", (set_name,)).fetchone()
+        if row and (row["title"] is not None or self.now() - row["fetched"] < 86400):
+            return row["title"]
+        try:
+            sset = await self._get_set(set_name)
+        except Exception as e:  # noqa: BLE001
+            log.debug("source title lookup failed for %s: %s", set_name, e)
+            return None
+        title = sset.title if sset else None
+        self.store.db.execute("INSERT OR REPLACE INTO set_titles(name,title,fetched) VALUES(?,?,?)",
+                              (set_name, title, self.now()))
+        return title
+
+    async def _prepare(self, ctx: Ctx, upload: bool) -> tuple[InputSticker, bytes | None]:
+        """The InputSticker to send and the bytes as added (for the archive; None if unknown)."""
+        job = ctx.job
+        kw = {"keywords": ctx.keywords} if ctx.keywords else {}
+        if ctx.kind == "sticker":
+            fmt = ctx.fmt
             if not upload:
-                return InputSticker(sticker=job["file_id"], format=fmt, emoji_list=emoji_list)
-            data = await self._download(job["file_id"])
+                return InputSticker(sticker=job["file_id"], format=fmt, emoji_list=ctx.emoji_list, **kw), ctx.data
+            data = ctx.data if ctx.data is not None else await self._download(job["file_id"])
             if fmt == "static":
                 body, fname = media.to_static(data)
             elif fmt == "video":
                 body, fname = await media.to_video(data, ".webm"), "sticker.webm"
             else:  # animated .tgs: upload as-is
                 body, fname = data, "sticker.tgs"
-            return InputSticker(sticker=BufferedInputFile(body, fname), format=fmt, emoji_list=emoji_list)
+            return InputSticker(sticker=BufferedInputFile(body, fname), format=fmt, emoji_list=ctx.emoji_list, **kw), body
 
         # media: photo / image / gif / video
-        data = await self._download(job["file_id"])
+        data = ctx.data if ctx.data is not None else await self._download(job["file_id"])
         try:
             if job["media"] in ("photo", "image"):
                 body, fname = media.to_static(data)
-                return InputSticker(sticker=BufferedInputFile(body, fname), format="static", emoji_list=emoji_list)
-            body = await media.to_video(data, job.get("suffix") or ".mp4")
+            else:
+                body, fname = await media.to_video(data, job.get("suffix") or ".mp4"), "sticker.webm"
         except media.ConversionError as e:
             raise Permanent(f"conversion failed: {e}") from e
-        return InputSticker(sticker=BufferedInputFile(body, "sticker.webm"), format="video", emoji_list=emoji_list)
+        return InputSticker(sticker=BufferedInputFile(body, fname), format=ctx.fmt, emoji_list=ctx.emoji_list, **kw), body
+
+    async def build_input(self, job: dict, upload: bool, emoji: str) -> InputSticker:
+        """Compatibility helper (rebuild): an InputSticker for a plain job."""
+        ctx = self._ctx(job)
+        ctx.emoji_list = telegram_emoji_list(emoji, default=self.cfg.default_emoji)
+        inp, _ = await self._prepare(ctx, upload)
+        return inp
 
     # ------------------------------------------------------------- placement
+    async def _known_uids(self, pack: str) -> set[str]:
+        return {r[0] for r in self.store.db.execute(
+            "SELECT pack_uid FROM stickers WHERE pack_name=? AND pack_uid<>''", (pack,))}
+
+    async def _trace_of_add(self, name: str, stored_count: int) -> bool:
+        """After an ambiguous add: is there evidence the sticker landed (more stickers, or an unknown id)?"""
+        sset = await self._get_set(name)  # may raise Transient: then the job retries, nothing is resent
+        if sset is None:
+            return False
+        known = await self._known_uids(name)
+        extra = [s for s in sset.stickers if s.file_unique_id not in known]
+        applied = len(sset.stickers) > stored_count or bool(extra)
+        log.warning("Ambiguous add to %s: pack has %d (we knew %d), %d unknown ids -> %s",
+                    name, len(sset.stickers), stored_count, len(extra), "applied" if applied else "no trace")
+        return applied
+
     async def _create_pack(self, inp: InputSticker) -> str:
-        idx = self.store.max_index() + 1
+        idx = self.store.next_pack_index()
         for _ in range(200):
             name = pack_name(self.cfg.pack_basename, idx, self.bot_username)
+            if self.store.burned(name):
+                idx += 1
+                continue
             existing = await self._get_set(name)
             if existing is not None:
                 # a pack of ours we didn't know about: adopt it
@@ -280,17 +371,41 @@ class Hoover:
                 idx += 1
                 continue
             title = self.cfg.title_for(idx)
-            try:
-                await self.tg(lambda: self.bot.create_new_sticker_set(
-                    user_id=self.cfg.owner_id, name=name, title=title, stickers=[inp]
-                ), f"create {name}")
-            except TelegramBadRequest as e:
-                if _has(e.message, "NAME_OCCUPIED", "SHORTNAME_OCCUPY"):
-                    idx += 1
-                    continue
-                if _has(e.message, "PEER_ID_INVALID", "USER_ID_INVALID", "USER_NOT_FOUND", "CHAT_NOT_FOUND"):
-                    raise Permanent("owner must open a DM with the bot and press Start first") from e
-                raise
+            ambiguous = taken = False
+            for send in range(4):
+                try:
+                    await self.tg(lambda: self.bot.create_new_sticker_set(
+                        user_id=self.cfg.owner_id, name=name, title=title, stickers=[inp]
+                    ), f"create {name}", retry_net=False)
+                    break
+                except Ambiguous as e:
+                    ambiguous = True
+                    log.warning("%s; looking before resending", e)
+                    mine = await self._get_set(name)
+                    if mine is not None and mine.stickers:  # the name is unique: it exists, so we made it
+                        self.store.upsert_pack(name, idx, mine.title, len(mine.stickers), False)
+                        log.info("Created pack %s (confirmed by re-read)", name)
+                        return name
+                    await self.sleep(2 ** (send + 1))
+                except (TelegramBadRequest, TelegramForbiddenError) as e:
+                    if errors.is_owner_unreachable(e.message):
+                        raise OwnerUnreachable("the owner must open a DM with the bot and press Start first") from e
+                    if isinstance(e, TelegramBadRequest) and errors.is_name_taken(e.message):
+                        if ambiguous:  # our own earlier attempt may be what occupies the name
+                            mine = await self._get_set(name)
+                            if mine is not None and mine.stickers:
+                                self.store.upsert_pack(name, idx, mine.title, len(mine.stickers), False)
+                                return name
+                        taken = True
+                        self.store.db.execute("INSERT OR IGNORE INTO burned_names(name, idx) VALUES(?,?)", (name, idx))
+                        log.warning("Pack name %s is occupied (maybe a deleted pack); never reusing it", name)
+                        break
+                    raise
+            else:
+                raise Transient(f"create {name} kept failing")
+            if taken:
+                idx += 1
+                continue
             self.store.upsert_pack(name, idx, title, 1, False)
             log.info("Created pack %s", name)
             return name
@@ -308,18 +423,31 @@ class Hoover:
                 return Placed(name, True, 1)
             name = row["name"]
             try:
-                await self.tg(lambda: self.bot.add_sticker_to_set(
-                    user_id=self.cfg.owner_id, name=name, sticker=inp
-                ), f"add to {name}")
-            except TelegramBadRequest as e:
-                if is_full_error(e.message):
-                    log.info("Pack %s is full according to Telegram; rolling over", name)
-                    self.store.mark_full(name)
-                    continue
-                if is_missing_set_error(e.message):
-                    log.warning("Pack %s vanished; forgetting it", name)
-                    self.store.drop_pack(name)
-                    continue
+                for send in range(4):
+                    try:
+                        await self.tg(lambda: self.bot.add_sticker_to_set(
+                            user_id=self.cfg.owner_id, name=name, sticker=inp
+                        ), f"add to {name}", retry_net=False)
+                        break
+                    except Ambiguous as e:
+                        log.warning("%s; looking before resending", e)
+                        if await self._trace_of_add(name, row["count"]):
+                            break
+                        await self.sleep(2 ** (send + 1))
+                else:
+                    raise Transient(f"add to {name} kept failing")
+            except (TelegramBadRequest, TelegramForbiddenError) as e:
+                if errors.is_owner_unreachable(e.message):
+                    raise OwnerUnreachable("the owner must open a DM with the bot and press Start first") from e
+                if isinstance(e, TelegramBadRequest):
+                    if is_full_error(e.message):
+                        log.info("Pack %s is full according to Telegram; rolling over", name)
+                        self.store.mark_full(name)
+                        continue
+                    if is_missing_set_error(e.message):
+                        log.warning("Pack %s vanished; forgetting it", name)
+                        self.store.drop_pack(name)
+                        continue
                 raise
             return Placed(name, False, row["count"] + 1)
         raise Permanent("could not find a pack with room")
@@ -331,7 +459,7 @@ class Hoover:
         try:
             sset = await self._get_set(placed.pack)
         except Exception as e:  # noqa: BLE001
-            log.warning("Could not refresh %s after add: %s", placed.pack, e)
+            log.warning("Could not refresh %s after add: %s", placed.pack, redact(str(e)))
             self.store.set_pack_count(placed.pack, placed.count, self.cfg.pack_limit)
             return "", ""
         if sset is None or not sset.stickers:
@@ -345,22 +473,97 @@ class Hoover:
         return last.file_id, last.file_unique_id
 
     # --------------------------------------------------------------- process
+    def _ctx(self, job: dict) -> Ctx:
+        kind = job["kind"]
+        if kind == "sticker":
+            fmt = job.get("format", "static")
+        else:
+            fmt = "static" if job.get("media") in ("photo", "image") else "video"
+        return Ctx(
+            job=job, kind=kind, fmt=fmt, caption=job.get("caption"), source_set=job.get("set_name"),
+            adder_id=job.get("user_id"), chat_id=job.get("chat_id"), message_id=job.get("message_id"),
+            force=bool(job.get("force")), clip_start=job.get("clip_start"))
+
+    async def admit(self, job: dict, msg: Any = None) -> str | None:
+        """Refusal reason or None. Built-in guards (group binding, roles) first, then the features' hooks.
+        Fails closed: a guard that raises refuses."""
+        for g in self.guards:
+            try:
+                reason = await g(job, msg)
+            except Exception as e:  # noqa: BLE001
+                log.exception("guard failed; refusing")
+                return f"guard error: {type(e).__name__}"
+            if reason:
+                return reason
+        return await self.hooks.admit(msg, job)
+
+    async def _learn_alias(self, row, uid: str) -> None:
+        self.store.link_uids(row["id"], aliases=[uid])
+        self.store.mark_seen(uid)
+
+    def _sha_row(self, sha: str):
+        return self.store.db.execute(
+            "SELECT * FROM stickers WHERE sha256=? ORDER BY (status='active') DESC, id LIMIT 1", (sha,)).fetchone()
+
     async def process(self, job: dict) -> tuple[str, str]:
         """Return (outcome, detail). Raises Transient for retry-later."""
         uid = job["uid"]
-        rebuild = bool(job.get("rebuild"))
-        if rebuild:
-            if self.store.rb_is_done(uid):
-                return DUP, "already copied"
+        if job.get("rebuild"):
+            return await self._process_rebuild(job)
+        force = bool(job.get("force"))
+        reason = await self.admit(job)
+        if reason:
+            return SKIPPED, reason
+        revive = None
+        row = self.store.sticker_for_uid(uid)
+        if row is not None and row["status"] == "removed":
+            if not force:
+                return BLOCKED, "removed earlier (use /steal to bring it back)"
+            revive = row["id"]
         elif self.store.is_seen(uid):
             return DUP, "already hoovered"
 
-        upload = job["kind"] != "sticker"
-        emoji = job.get("emoji") or self.cfg.default_emoji
+        ctx = self._ctx(job)
+        ctx.emoji_list = telegram_emoji_list(job.get("emoji") or self.cfg.default_emoji,
+                                             default=self.cfg.default_emoji)
+        ctx.source_title = await self.source_title(ctx.source_set)
+        if job.get("from_archive"):
+            ctx.data = self.archive.read(job["from_archive"])
+        if ctx.data is None:
+            try:
+                ctx.data = await self._download(job["file_id"])
+            except (Permanent, TelegramBadRequest) as e:
+                if ctx.kind != "sticker":
+                    raise Permanent(getattr(e, "message", None) or str(e)) from e
+                log.info("could not download %s for the archive (%s); adding by file id", uid, e)
+        if ctx.data is not None:
+            ctx.sha256 = sha256_of(ctx.data)
+            if ctx.kind == "sticker":
+                v = self._sha_verdict(ctx.sha256, uid, force)
+                if v:
+                    return v
+        verdict = await self.hooks.identify(ctx)
+        if verdict is not None:
+            if verdict.kind == "same":
+                if verdict.row_id and (r := self.store.sticker(verdict.row_id)):
+                    await self._learn_alias(r, uid)
+                return DUP, verdict.detail or "same sticker already in the packs"
+            if verdict.kind == "blocked" and not force:
+                return BLOCKED, verdict.detail or "blocked"
+            if verdict.kind == "similar":
+                ctx.notes["similar_to"] = verdict.row_id
+        if ctx.kind == "media":
+            await self.hooks.transform(ctx)
+
+        upload = ctx.kind != "sticker"
         last_err = ""
         for _ in range(4):
             try:
-                inp = await self.build_input(job, upload, emoji)
+                inp, final = await self._prepare(ctx, upload)
+                if ctx.kind == "media" and final is not None:
+                    v = self._sha_verdict(sha256_of(final), uid, force)
+                    if v:
+                        return v
                 placed = await self.place(inp)
             except media.ConversionError as e:
                 raise Permanent(f"conversion failed: {e}") from e
@@ -370,54 +573,135 @@ class Hoover:
                     log.info("file_id reuse rejected (%s); re-uploading %s", e.message, uid)
                     upload = True
                     continue
-                if is_emoji_error(e.message) and emoji != self.cfg.default_emoji:
-                    emoji = self.cfg.default_emoji
+                if is_emoji_error(e.message) and ctx.emoji_list != [self.cfg.default_emoji]:
+                    ctx.emoji_list = [self.cfg.default_emoji]
                     continue
                 raise Permanent(e.message) from e
             except TelegramForbiddenError as e:
+                if errors.is_owner_unreachable(e.message):
+                    raise OwnerUnreachable("the owner must open a DM with the bot and press Start first") from e
                 raise Permanent(e.message) from e
 
             self.store.mark_seen(uid)  # before anything else can fail: never add twice
             file_id, pack_uid = await self._refresh(placed)
             self.store.mark_seen(pack_uid)
-            self.store.record_sticker(uid, placed.pack, file_id, pack_uid)
+            rid = self.catalog.record_add(ctx, placed, file_id, pack_uid, revive_id=revive)
+            ctx.row = self.store.sticker(rid)
+            await self._archive(rid, final, ctx)
             if placed.created:
                 await self._announce_pack(placed.pack, job)
             job["_pack"] = placed.pack
             job["_new_file_id"] = file_id
-            if rebuild:
-                self.store.rb_mark_done(uid, placed.pack)
-                await self.sleep(1.0)  # gentle pace for bulk copying
+            job["_row_id"] = rid
+            await self.hooks.fire("added", self.store.sticker(rid), ctx)
+            await self._flush_deletes(placed.pack)
+            return OK, placed.pack
+        raise Permanent(last_err or "gave up")
+
+    def _sha_verdict(self, sha: str, uid: str, force: bool) -> tuple[str, str] | None:
+        r = self._sha_row(sha)
+        if r is None:
+            return None
+        if r["status"] == "active":
+            self.store.link_uids(r["id"], aliases=[uid])
+            self.store.mark_seen(uid)
+            return DUP, f"same file as #{r['id']}"
+        if not force:
+            return BLOCKED, "the same file was removed earlier (use /steal to bring it back)"
+        return None
+
+    async def _archive(self, rid: int, data: bytes | None, ctx: Ctx) -> None:
+        """Write the sticker as added to the archive (best effort: the add already happened)."""
+        if data is None:
+            self.store.enqueue({"sticker_id": rid}, priority=BULK, dedup=f"backfill:{rid}", op="backfill")
+            return
+        try:
+            sha, rel = self.archive.put(data)
+        except OSError as e:
+            log.error("Could not archive sticker #%d: %s", rid, e)
+            self.store.enqueue({"sticker_id": rid}, priority=BULK, dedup=f"backfill:{rid}", op="backfill")
+            return
+        self.catalog.attach_file(rid, sha, rel, ctx.fmt)
+        await self.hooks.fire("archived", self.store.sticker(rid), data)
+
+    async def _process_rebuild(self, job: dict) -> tuple[str, str]:
+        """Copy one sticker of an old pack into the new packs (by file id; the catalogue row moves)."""
+        uid = job["uid"]
+        if self.store.rb_is_done(uid):
+            return DUP, "already copied"
+        ctx = self._ctx(job)
+        ctx.emoji_list = telegram_emoji_list(job.get("emoji") or self.cfg.default_emoji,
+                                             default=self.cfg.default_emoji)
+        upload = False
+        last_err = ""
+        for _ in range(4):
+            try:
+                inp, _ = await self._prepare(ctx, upload)
+                placed = await self.place(inp)
+            except media.ConversionError as e:
+                raise Permanent(f"conversion failed: {e}") from e
+            except TelegramBadRequest as e:
+                last_err = e.message
+                if is_file_error(e.message) and not upload:
+                    upload = True
+                    continue
+                if is_emoji_error(e.message) and ctx.emoji_list != [self.cfg.default_emoji]:
+                    ctx.emoji_list = [self.cfg.default_emoji]
+                    continue
+                raise Permanent(e.message) from e
+            except TelegramForbiddenError as e:
+                if errors.is_owner_unreachable(e.message):
+                    raise OwnerUnreachable("the owner must open a DM with the bot and press Start first") from e
+                raise Permanent(e.message) from e
+            self.store.mark_seen(uid)
+            file_id, pack_uid = await self._refresh(placed)
+            self.store.mark_seen(pack_uid)
+            self.catalog.repoint(uid, placed, file_id, pack_uid, ctx.fmt, job.get("emoji"))
+            if placed.created:
+                await self._announce_pack(placed.pack, job)
+            job["_pack"] = placed.pack
+            job["_new_file_id"] = file_id
+            self.store.rb_mark_done(uid, placed.pack)
+            await self.sleep(1.0)  # gentle pace for bulk copying
             return OK, placed.pack
         raise Permanent(last_err or "gave up")
 
     async def _announce_pack(self, name: str, job: dict) -> None:
         chat = job.get("chat_id") or self.cfg.owner_id
-        try:
-            await self.tg(lambda: self.bot.send_message(
-                chat, f"New pack created 👉 https://t.me/addstickers/{name}"
-            ), "announce")
-        except Exception as e:  # noqa: BLE001
-            log.warning("Could not announce new pack: %s", e)
+        await self._say(chat, f"New pack created 👉 https://t.me/addstickers/{name}", quiet=True)
 
     # ----------------------------------------------------------------- worker
-    def enqueue(self, job: dict) -> int:
-        jid = self.store.enqueue(job)
+    def enqueue(self, job: dict, priority: int = 0, dedup: str | None = None, op: str = "add") -> int:
+        jid = self.store.enqueue(job, priority=priority, dedup=dedup, op=op)
         self.wake.set()
         return jid
 
     async def run_once(self) -> bool:
         """Process one due job. Returns False if the queue had nothing due."""
-        nxt = self.store.next_job()
-        if nxt is None:
+        row = self.store.next_job_row(bulk_ok=self.now() >= self._bulk_after)
+        if row is None:
             return False
-        job_id, job, attempts = nxt
+        job_id, attempts, op = row["id"], row["attempts"], row["op"]
+        job = json.loads(row["payload"])
+        if op == "add":
+            handler: Callable[[dict], Awaitable[tuple[str, str]]] = self.process
+        elif op in self.ops:
+            handler = self.ops[op][0]
+        else:  # a feature that is switched off: keep the job for when it is back
+            log.warning("No handler for job op %r (job %s); keeping it for later", op, job_id)
+            self.store.defer_job(job_id, 3600, count_attempt=False)
+            return True
         try:
-            outcome, detail = await self.process(job)
+            outcome, detail = await handler(job)
+        except OwnerUnreachable as e:
+            log.warning("Job %s waits: %s", job_id, e)
+            self.store.defer_job(job_id, OWNER_RETRY, count_attempt=False)
+            await self._alert("Owner has not started the bot", str(e), key="owner-unreachable")
+            return True
         except Transient as e:
             if attempts < 8:
                 delay = min(600, 15 * 2 ** attempts)
-                log.warning("Job %s transient failure (%s); retry in %ss", job_id, e, delay)
+                log.warning("Job %s transient failure (%s); retry in %ss", job_id, redact(str(e)), delay)
                 self.store.defer_job(job_id, delay)
                 return True
             outcome, detail = FAIL, str(e)
@@ -430,7 +714,16 @@ class Hoover:
                 return True
             outcome, detail = FAIL, f"internal error: {e}"
 
+        detail = redact(detail)
         self.store.finish_job(job_id)
+        if op != "add":
+            if self.ops[op][1] >= BULK:
+                self._bulk_after = self.now() + BULK_PACE
+            self.stats["bg_ok" if outcome != FAIL else "bg_fail"] += 1
+            if outcome == FAIL:
+                log.warning("Background job %s (%s) failed: %s", job_id, op, detail)
+            await self.hooks.fire("outcome", {**job, "op": op}, outcome, detail)
+            return True
         self.stats[outcome] += 1
         if outcome == FAIL:
             self.stats["last_error"] = f"{job.get('uid')}: {detail}"
@@ -438,21 +731,49 @@ class Hoover:
         else:
             log.info("Sticker %s: %s (%s)", job.get("uid"), outcome, detail)
         await self._feedback(job, outcome, detail)
+        await self.hooks.fire("outcome", job, outcome, detail)
         return True
+
+    # ------------------------------------------------------------ chat side
+    async def _alert(self, title: str, body: str, key: str | None = None) -> None:
+        if self.alert_fn:
+            try:
+                await self.alert_fn(title, body, key)
+            except Exception:  # noqa: BLE001
+                log.exception("alert failed")
+
+    async def _react(self, chat: int, msg_id: int, emoji: str) -> None:
+        if self.react_fn:
+            await self.react_fn(chat, msg_id, emoji)
+            return
+        try:
+            await self.tg(lambda: self.bot.set_message_reaction(
+                chat_id=chat, message_id=msg_id, reaction=[ReactionTypeEmoji(emoji=emoji)]
+            ), "react")
+        except Exception as e:  # noqa: BLE001 — message deleted, reactions off, etc.
+            log.debug("Reaction failed: %s", e)
+
+    async def _say(self, chat: int, text: str, quiet: bool = False) -> None:
+        if self.say_fn:
+            await self.say_fn(chat, text)
+            return
+        try:
+            await self.tg(lambda: self.bot.send_message(chat, text), "send")
+        except Exception as e:  # noqa: BLE001
+            log.warning("send_message failed: %s", redact(str(e)))
 
     async def _feedback(self, job: dict, outcome: str, detail: str) -> None:
         chat, msg_id = job.get("chat_id"), job.get("message_id")
-        if chat and msg_id and (outcome != DUP or job.get("react_dup", True)):
-            try:
-                await self.tg(lambda: self.bot.set_message_reaction(
-                    chat_id=chat, message_id=msg_id, reaction=[ReactionTypeEmoji(emoji=REACTIONS[outcome])]
-                ), "react")
-            except Exception as e:  # noqa: BLE001 — message deleted, reactions off, etc.
-                log.debug("Reaction failed: %s", e)
+        if chat and msg_id and outcome in REACTIONS and (outcome != DUP or job.get("react_dup", True)):
+            await self._react(chat, msg_id, REACTIONS[outcome])
         if chat and outcome == OK and job.get("send_result"):
             await self._send_result(chat, job)
         if chat and outcome == FAIL and (job.get("private") or job.get("send_result")):
-            await self._say(chat, f"Couldn't add that one: <code>{html.escape(detail[:300])}</code>")
+            text = f"Couldn't add that one: <code>{html.escape(detail[:300])}</code>"
+            if self.explain_fn and not job.get("private"):
+                await self.explain_fn(job, chat, text)
+            else:
+                await self._say(chat, text)
         if chat and outcome == OK and job.get("troll") and self.cfg.luke_id \
                 and random.random() < self.cfg.troll_chance:
             await self._say(chat, random.choice(TROLLS).format(luke=self.cfg.luke_id))
@@ -469,18 +790,12 @@ class Hoover:
                 await self.tg(lambda: self.bot.send_sticker(chat, sticker=fid, reply_parameters=reply), "send_sticker")
                 return
             except Exception as e:  # noqa: BLE001
-                log.warning("send_sticker failed: %s", e)
+                log.warning("send_sticker failed: %s", redact(str(e)))
         await self._say(chat, f"Added 👉 https://t.me/addstickers/{pack}")
-
-    async def _say(self, chat: int, text: str) -> None:
-        try:
-            await self.tg(lambda: self.bot.send_message(chat, text), "send")
-        except Exception as e:  # noqa: BLE001
-            log.warning("send_message failed: %s", e)
 
     # ------------------------------------------------------------ grab batches
     def start_batch(self, chat_id: int, label: str, total: int) -> str:
-        key = f"batch:{int(time.time() * 1000)}:{random.randint(0, 9999)}"
+        key = f"batch:{int(self.now() * 1000)}:{random.randint(0, 9999)}"
         self.store.put(key, {"chat": chat_id, "label": label, "total": total, OK: 0, DUP: 0, FAIL: 0})
         return key
 
@@ -488,7 +803,7 @@ class Hoover:
         b = self.store.get(key)
         if not b:
             return
-        b[outcome] += 1
+        b[outcome if outcome in (OK, DUP, FAIL) else DUP] += 1   # blocked/skipped count as "already had"
         if b[OK] + b[DUP] + b[FAIL] >= b["total"]:
             self.store.delete(key)
             await self._say(b["chat"], (
@@ -499,7 +814,7 @@ class Hoover:
             self.store.put(key, b)
 
     async def worker(self) -> None:
-        log.info("Worker started (%d jobs pending)", self.store.queue_size())
+        log.info("Worker started (%d jobs pending)", self.store.queue_size() + self.store.bulk_size())
         hb = asyncio.create_task(self._heartbeat_loop())
         try:
             await self._work_loop()
@@ -522,31 +837,120 @@ class Hoover:
                 await self.sleep(5)
             if not did:
                 self.wake.clear()
+                timeout = 20.0
+                if self.store.bulk_size() and self._bulk_after > self.now():
+                    timeout = max(0.05, min(timeout, self._bulk_after - self.now()))
                 try:
-                    await asyncio.wait_for(self.wake.wait(), timeout=20)
+                    await asyncio.wait_for(self.wake.wait(), timeout=timeout)
                 except asyncio.TimeoutError:
                     pass
 
     def heartbeat(self) -> None:
         try:
-            self.cfg.heartbeat_path.write_text(str(int(time.time())))
+            self.cfg.heartbeat_path.write_text(str(int(self.now())))
         except OSError:
             pass
 
+    # --------------------------------------------------------- background ops
+    async def _op_backfill(self, payload: dict) -> tuple[str, str]:
+        """Archive one imported sticker: getFile + download, sha256, content-addressed file."""
+        rid = payload["sticker_id"]
+        row = self.store.sticker(rid)
+        if row is None or row["status"] != "active" or row["sha256"]:
+            return SKIPPED, "nothing to do"
+
+        def give_up(why: str) -> tuple[str, str]:
+            failed = self.store.get("backfill_failed", [])
+            if rid not in failed:
+                self.store.put("backfill_failed", failed + [rid])
+            return FAIL, why
+
+        file_id = row["pack_file_id"]
+        for attempt in range(2):
+            if not file_id:
+                sset = await self._get_set(row["pack_name"])
+                match = [s for s in (sset.stickers if sset else []) if s.file_unique_id == row["pack_uid"]]
+                if not match:
+                    return give_up("sticker is not in its pack listing")
+                file_id = match[0].file_id
+                self.store.update_sticker(rid, pack_file_id=file_id)
+            try:
+                data = await self._download(file_id)
+                break
+            except Permanent as e:
+                return give_up(str(e))
+            except TelegramBadRequest as e:
+                if attempt == 0:
+                    file_id = ""   # stale id: take a fresh one from the listing and try once more
+                    continue
+                return give_up(e.message)
+        try:
+            sha, rel = self.archive.put(data)
+        except OSError as e:
+            raise Transient(f"archive write failed: {e}") from e
+        twin = self.store.db.execute(
+            "SELECT id FROM stickers WHERE sha256=? AND id<>? AND status='active' ORDER BY id LIMIT 1",
+            (sha, rid)).fetchone()
+        self.catalog.attach_file(rid, sha, rel, self.archive.format_of(rel))
+        if twin and twin["id"] < rid:
+            self.store.update_sticker(rid, dup_of=twin["id"])
+        await self.hooks.fire("archived", self.store.sticker(rid), data)
+        return OK, rel
+
     # ----------------------------------------------------------------- removal
+    async def remove_row(self, row_id: int) -> tuple[str, bool]:
+        """Remove a catalogue sticker: the removal is recorded at once (and lasts); the Telegram delete
+        happens now, or after the pack's next add when it is the pack's last sticker.
+        Returns (pack name, deferred)."""
+        row = self.store.sticker(row_id)
+        if row is None or row["status"] != "active":
+            return "", False
+        self.catalog.mark_removed(row_id)
+        pack = row["pack_name"]
+        sset = await self._get_set(pack)
+        if sset is None:
+            return pack, False
+        if len(sset.stickers) <= 1:
+            self.store.db.execute("INSERT OR IGNORE INTO pending_deletes(sticker_id, pack_name) VALUES(?,?)",
+                                  (row_id, pack))
+            log.info("#%d is the last sticker of %s: Telegram delete deferred until the next add", row_id, pack)
+            return pack, True
+        await self._delete_from_listing(row, sset)
+        return pack, False
+
     async def remove(self, pack_file_id: str, pack_uid: str) -> str:
+        """Remove by pack ids (a lasting removal: the catalogue row stays, status removed)."""
+        row = self.store.sticker_by_pack_uid(pack_uid, active_only=True) if pack_uid else None
+        if row is not None:
+            return (await self.remove_row(row["id"]))[0]
         await self.tg(lambda: self.bot.delete_sticker_from_set(sticker=pack_file_id), "delete")
-        row = self.store.sticker_by_pack_uid(pack_uid)
-        self.store.unsee(pack_uid)
-        if row:
-            self.store.unsee(row["source_uid"])
-            self.store.forget_sticker(row["id"])
-            pack = row["pack_name"]
-            sset = await self._get_set(pack)
-            if sset is not None:
-                self.store.set_pack_count(pack, len(sset.stickers), self.cfg.pack_limit)
-            return pack
         return ""
+
+    async def _delete_from_listing(self, row, sset) -> None:
+        match = [s for s in sset.stickers if row["pack_uid"] and s.file_unique_id == row["pack_uid"]] or \
+                [s for s in sset.stickers if row["pack_file_id"] and s.file_id == row["pack_file_id"]]
+        if not match:
+            return  # already gone from the pack
+        await self.tg(lambda: self.bot.delete_sticker_from_set(sticker=match[0].file_id), "delete")
+        self.store.set_pack_count(row["pack_name"], len(sset.stickers) - 1, self.cfg.pack_limit)
+
+    async def _flush_deletes(self, pack: str) -> None:
+        """Deferred deletes of a pack's last sticker, now that the pack has another one."""
+        pend = self.store.db.execute("SELECT sticker_id FROM pending_deletes WHERE pack_name=?", (pack,)).fetchall()
+        if not pend:
+            return
+        try:
+            sset = await self._get_set(pack)
+            for p in pend:
+                row = self.store.sticker(p["sticker_id"])
+                if row is not None and sset is not None and len(sset.stickers) > 1:
+                    await self._delete_from_listing(row, sset)
+                    sset = await self._get_set(pack)
+                if sset is not None and len(sset.stickers) <= 1:
+                    return
+                self.store.db.execute("DELETE FROM pending_deletes WHERE sticker_id=?", (p["sticker_id"],))
+        except Exception as e:  # noqa: BLE001 - try again after the next add
+            log.warning("Deferred delete in %s failed: %s", pack, redact(str(e)))
 
 
 class _Adopted(Exception):

@@ -113,7 +113,7 @@ class Rebuilder:
         for i in items:
             self.h.enqueue({"kind": "sticker", "file_id": i["file_id"], "uid": i["uid"],
                             "format": i["format"], "emoji": i["emoji"], "rebuild": True,
-                            "batch": batch, "chat_id": None, "private": False})
+                            "batch": batch, "chat_id": None, "private": False, "origin": "rebuild"})
         log.info("Rebuild started: %d stickers from %d packs", len(items), len(names))
         return (f"🧹 Rebuild started: copying {len(items)} stickers from {len(names)} packs. "
                 f"Old packs are frozen and untouched. I'll message you when the copy is done. "
