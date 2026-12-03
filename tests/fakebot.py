@@ -65,7 +65,7 @@ class FakeBot:
         # switches
         self.copies_keep_uid = False
         self.add_merges_silently = False
-        self.stale_get_set = False
+        self._stale = False
         self.edits_change_ids = False
         self.owner_started = True
         self.allow_delete_set = False
@@ -111,6 +111,16 @@ class FakeBot:
         if not self.owner_started:
             raise bad(NOT_STARTED)
 
+    @property
+    def stale_get_set(self) -> bool:
+        return self._stale
+
+    @stale_get_set.setter
+    def stale_get_set(self, on: bool) -> None:
+        """Switching it on freezes every listing as it is NOW (a Telegram cache); `refresh()` thaws."""
+        self._stale = on
+        self._frozen = {n: list(s["stickers"]) for n, s in self.sets.items()} if on else {}
+
     def refresh(self, name: str | None = None):
         """Make a stale listing current again."""
         for n in ([name] if name else list(self._frozen)):
@@ -127,9 +137,8 @@ class FakeBot:
             raise bad("STICKERSET_INVALID")
         s = self.sets[name]
         stickers = list(s["stickers"])
-        if self.stale_get_set:
-            stickers = self._frozen.setdefault(name, stickers)
-            stickers = list(stickers)
+        if self._stale and name in self._frozen:
+            stickers = list(self._frozen[name])
         return SimpleNamespace(name=name, title=s["title"], stickers=stickers)
 
     async def create_new_sticker_set(self, user_id, name, title, stickers):

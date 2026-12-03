@@ -186,7 +186,7 @@ def chosen_inline_result(user_id=OWNER, result_id="s:1", query="cat"):
 
 def my_chat_member(chat_id=GROUP, status="kicked"):
     bot_user = {"id": 999, "is_bot": True, "first_name": "bot", "username": "hooverbot"}
-    cm = lambda s: {"status": s, "user": bot_user}  # noqa: E731
+    cm = lambda s: {"status": s, "user": bot_user, **({"until_date": 0} if s == "kicked" else {})}  # noqa: E731
     return {"chat": chat(chat_id), "from": user(OWNER), "date": 1_700_000_000,
             "old_chat_member": cm("member"), "new_chat_member": cm(status)}
 
