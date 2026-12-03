@@ -191,7 +191,7 @@ class Hoover:
         found: dict[str, Any] = {}
         misses, i = 0, 1
         # probe sequential names; tolerate gaps
-        while misses < 5 and i < 1000:
+        while misses < 25 and i < 1000:
             name = pack_name(self.cfg.pack_basename, i, self.bot_username)
             sset = await self._get_set(name)
             if sset is None:
@@ -348,7 +348,11 @@ class Hoover:
     async def process(self, job: dict) -> tuple[str, str]:
         """Return (outcome, detail). Raises Transient for retry-later."""
         uid = job["uid"]
-        if self.store.is_seen(uid):
+        rebuild = bool(job.get("rebuild"))
+        if rebuild:
+            if self.store.rb_is_done(uid):
+                return DUP, "already copied"
+        elif self.store.is_seen(uid):
             return DUP, "already hoovered"
 
         upload = job["kind"] != "sticker"
@@ -381,6 +385,9 @@ class Hoover:
                 await self._announce_pack(placed.pack, job)
             job["_pack"] = placed.pack
             job["_new_file_id"] = file_id
+            if rebuild:
+                self.store.rb_mark_done(uid, placed.pack)
+                await self.sleep(1.0)  # gentle pace for bulk copying
             return OK, placed.pack
         raise Permanent(last_err or "gave up")
 

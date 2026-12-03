@@ -36,6 +36,8 @@ class RecBot(Bot):
             return await f.add_sticker_to_set(method.user_id, method.name, method.sticker)
         if name == "CreateNewStickerSet":
             return await f.create_new_sticker_set(method.user_id, method.name, method.title, method.stickers)
+        if name == "DeleteStickerSet":
+            return await f.delete_sticker_set(method.name)
         if name == "DeleteStickerFromSet":
             return await f.delete_sticker_from_set(method.sticker)
         if name == "GetFile":
@@ -205,3 +207,85 @@ def test_steal_sticker_replies_with_new_sticker(tmp_path):
     sent = [m for n, m in t.bot.sent if n == "SendSticker"]
     assert len(sent) == 1
     assert sent[0].chat_id == -100 and sent[0].reply_parameters.message_id is not None
+
+
+def _fragments(t, sizes):
+    from types import SimpleNamespace as NS
+    n = 0
+    for i, size in enumerate(sizes, 1):
+        sts = []
+        for _ in range(size):
+            n += 1
+            sts.append(NS(file_id=f"old{n}", file_unique_id=f"ou{n}", type="regular", is_animated=False,
+                          is_video=False, emoji="🙂"))
+        t.fake.sets[f"stickies_{i}_by_hooverbot"] = {"title": f"Stickies {i}", "stickers": sts}
+    return n
+
+
+def _owner_dm(t, text):
+    return t.send(t.msg(user=OWNER, chat=OWNER, text=text))
+
+
+def test_rebuild_plan_start_copy_verify_delete(tmp_path):
+    t = H(tmp_path)
+    t.cfg.pack_limit = 4
+    t.fake.limit = 4
+    total = _fragments(t, [2, 1, 4])
+
+    async def go():
+        await t.h.start()
+        await _owner_dm(t, "/rebuild plan")
+        assert t.store.queue_size() == 0 and not t.store.frozen_names()      # plan changes nothing
+        await t.send(t.msg(user=RANDO, chat=RANDO, text="/rebuild start"))   # not owner: ignored
+        assert t.store.queue_size() == 0
+        await _owner_dm(t, "/rebuild start")
+        await t.drain()
+        await _owner_dm(t, "/rebuild status")
+        await _owner_dm(t, "/rebuild delete")        # asks, deletes nothing
+        assert not [c for c in t.fake.calls if c[0] == "delete_set"]
+        await _owner_dm(t, "/rebuild delete yes")
+
+    run(go())
+    texts = t.bot.texts()
+    assert any("Rebuild plan" in x and "2 new packs" in x for x in texts)
+    new = {n: len(s["stickers"]) for n, s in t.fake.sets.items()}
+    assert new == {"stickies_4_by_hooverbot": 4, "stickies_5_by_hooverbot": 3}      # 7 stickers, 4 + 3
+    assert [c for c in t.fake.calls if c[0] == "delete_set"] == [("delete_set", f"stickies_{i}_by_hooverbot") for i in (1, 2, 3)]
+    assert not [c for c in t.fake.calls if c[0] == "add" and c[1].startswith(("stickies_1", "stickies_2", "stickies_3"))]
+    assert any("Copy finished" in x or "Copying" in x for x in texts)
+    assert any("Verified" in x for x in texts) and any("Deleted 3 old packs" in x for x in texts)
+    assert any("Rebuild</b>" in x and f"{total} added" in x for x in texts)
+
+
+def test_rebuild_keep_leaves_old_packs_and_retires_them(tmp_path):
+    t = H(tmp_path)
+    _fragments(t, [2, 2])
+
+    async def go():
+        await t.h.start()
+        await _owner_dm(t, "/rebuild start")
+        await t.drain()
+        await _owner_dm(t, "/rebuild keep")
+        await t.send(t.msg(user=RANDO, **t.sticker("fresh")))
+        await t.drain()
+
+    run(go())
+    assert "stickies_1_by_hooverbot" in t.fake.sets and not [c for c in t.fake.calls if c[0] == "delete_set"]
+    assert len(t.fake.sets["stickies_1_by_hooverbot"]["stickers"]) == 2    # never written to again
+    assert len(t.store.frozen_names()) == 2
+
+
+def test_rebuild_delete_refused_until_copy_complete_and_cancel_unfreezes(tmp_path):
+    t = H(tmp_path)
+    _fragments(t, [2, 2])
+
+    async def go():
+        await t.h.start()
+        await _owner_dm(t, "/rebuild start")
+        await _owner_dm(t, "/rebuild delete yes")      # nothing copied yet
+        await _owner_dm(t, "/rebuild cancel")
+
+    run(go())
+    assert not [c for c in t.fake.calls if c[0] == "delete_set"]
+    assert not t.store.frozen_names() and t.store.queue_size() == 0
+    assert any("Nothing to delete yet" in x or "not all" in x.lower() for x in t.bot.texts())

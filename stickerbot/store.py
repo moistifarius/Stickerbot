@@ -32,6 +32,11 @@ CREATE TABLE IF NOT EXISTS jobs (
     created   REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS frozen (name TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS rebuild_items (
+    uid TEXT PRIMARY KEY, src_pack TEXT NOT NULL, pos INTEGER NOT NULL,
+    done INTEGER NOT NULL DEFAULT 0, new_pack TEXT
+);
 """
 
 
@@ -94,7 +99,8 @@ class Store:
 
     def current_pack(self, limit: int) -> sqlite3.Row | None:
         return self.db.execute(
-            "SELECT * FROM packs WHERE full=0 AND count<? ORDER BY idx DESC LIMIT 1", (limit,)
+            "SELECT * FROM packs WHERE full=0 AND count<? AND name NOT IN (SELECT name FROM frozen) "
+            "ORDER BY idx DESC LIMIT 1", (limit,)
         ).fetchone()
 
     def packs(self) -> list[sqlite3.Row]:
@@ -138,7 +144,8 @@ class Store:
     def next_job(self, now: float | None = None) -> tuple[int, dict, int] | None:
         now = time.time() if now is None else now
         row = self.db.execute(
-            "SELECT * FROM jobs WHERE not_before<=? ORDER BY id LIMIT 1", (now,)
+            "SELECT * FROM jobs WHERE not_before<=? "
+            "ORDER BY (payload LIKE '%\"rebuild\": true%'), id LIMIT 1", (now,)
         ).fetchone()
         if not row:
             return None
@@ -155,3 +162,37 @@ class Store:
 
     def queue_size(self) -> int:
         return self.db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+
+    # -- retired / frozen packs (never receive new stickers) ------------------
+    def freeze(self, *names: str) -> None:
+        self.db.executemany("INSERT OR IGNORE INTO frozen(name) VALUES(?)", [(n,) for n in names])
+
+    def unfreeze(self, *names: str) -> None:
+        self.db.executemany("DELETE FROM frozen WHERE name=?", [(n,) for n in names])
+
+    def frozen_names(self) -> set[str]:
+        return {r["name"] for r in self.db.execute("SELECT name FROM frozen")}
+
+    # -- rebuild bookkeeping --------------------------------------------------
+    def rb_add_items(self, items: list[tuple[str, str, int]]) -> None:
+        self.db.executemany(
+            "INSERT OR IGNORE INTO rebuild_items(uid,src_pack,pos) VALUES(?,?,?)", items
+        )
+
+    def rb_mark_done(self, uid: str, new_pack: str) -> None:
+        self.db.execute("UPDATE rebuild_items SET done=1,new_pack=? WHERE uid=?", (new_pack, uid))
+
+    def rb_is_done(self, uid: str) -> bool:
+        r = self.db.execute("SELECT done FROM rebuild_items WHERE uid=?", (uid,)).fetchone()
+        return bool(r and r["done"])
+
+    def rb_counts(self) -> tuple[int, int]:
+        r = self.db.execute("SELECT COUNT(*), COALESCE(SUM(done),0) FROM rebuild_items").fetchone()
+        return r[0], r[1]
+
+    def rb_clear(self) -> None:
+        self.db.execute("DELETE FROM rebuild_items")
+
+    def cancel_rebuild_jobs(self) -> int:
+        cur = self.db.execute("DELETE FROM jobs WHERE payload LIKE '%\"rebuild\": true%'")
+        return cur.rowcount

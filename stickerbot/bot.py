@@ -17,6 +17,7 @@ from aiogram.types import BotCommand, Message
 
 from .config import Config
 from .engine import Hoover, emoji_from_caption, is_missing_set_error
+from .rebuild import Rebuilder
 from .store import Store
 
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
@@ -154,6 +155,37 @@ def build(cfg: Config, bot: Bot, store: Store) -> tuple[Dispatcher, Hoover]:
         if len(body) > 3900:
             body = "…" + body[-3900:]
         await msg.reply(f"<pre>{body}</pre>")
+
+    rebuilder = Rebuilder(hoover)
+
+    @dp.message(Command("rebuild"))
+    async def rebuild_cmd(msg: Message, command: CommandObject) -> None:
+        if uid(msg) != cfg.owner_id:
+            return
+        if msg.chat.type != "private":
+            await msg.reply("Send /rebuild to me in a DM.")
+            return
+        args = (command.args or "").split()
+        sub = args[0].lower() if args else "plan"
+        try:
+            if sub == "plan":
+                text = await rebuilder.plan()
+            elif sub == "start":
+                text = await rebuilder.start(msg.chat.id)
+            elif sub == "status":
+                text = rebuilder.status()
+            elif sub == "cancel":
+                text = rebuilder.cancel()
+            elif sub == "keep":
+                text = rebuilder.keep()
+            elif sub == "delete":
+                text = await rebuilder.delete(confirm=len(args) > 1 and args[1].lower() == "yes")
+            else:
+                text = "Usage: /rebuild plan | start | status | cancel | keep | delete"
+        except Exception as e:  # noqa: BLE001
+            log.exception("rebuild %s failed", sub)
+            text = f"Rebuild error: <code>{html.escape(str(e)[:300])}</code>"
+        await msg.reply(text)
 
     @dp.message(Command("undo"))
     async def undo_cmd(msg: Message) -> None:

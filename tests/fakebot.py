@@ -104,3 +104,10 @@ class FakeBot:
 
     async def send_sticker(self, chat_id, sticker, **kw):
         self.messages.append((chat_id, f"<sticker {sticker}>"))
+
+    async def delete_sticker_set(self, name):
+        self.calls.append(("delete_set", name))
+        if name not in self.sets:
+            raise bad("STICKERSET_INVALID")
+        del self.sets[name]
+        return True
