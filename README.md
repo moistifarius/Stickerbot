@@ -57,3 +57,13 @@ docker run --rm -u 0 -v "$PWD/tests:/app/tests:ro" stickerbot:local \
 
 The tests use a fake Telegram bot (`tests/fakebot.py`) for the queue, pack and retry
 logic, and real ffmpeg and Pillow for the media conversion.
+
+## v2.2 foundation
+
+- **Group binding (fail-closed):** set `GROUP_ID` (or send `/bind` in the group as the owner). Until then nothing is hoovered from groups. DMs are served to the owner, `ALLOWED_USERS` and people seen in the group.
+- **Roles:** owner, trusted (`ALLOWED_USERS`, or all members with `TRUST_MEMBERS=1`), member (seen in the group), anyone. Commands are role-checked before they run; `/help` lists what your role can use.
+- **Catalogue and archive:** every sticker in our packs is a database row (provenance, emoji, usage count). Every add downloads the original once and archives it (`ARCHIVE_DIR`); existing stickers are imported at start-up and archived slowly in the background.
+- **Lasting removal:** `/undo` and `/remove` keep the row and block the sticker (reaction 🙈) until `/steal` or `/restore <n>`; `/removed` lists them. A pack's last sticker is never deleted on Telegram until the pack gets another one.
+- **Safer adds:** after a network error the bot looks at the pack before it resends, so a lost reply does not double-add.
+- **Quiet group:** reactions only; owner commands typed in the group answer in the owner's DM; failure notes go to the user's DM or delete themselves after a minute.
+- **Features:** drop a module in `stickerbot/features/` (see `docs/ARCHITECTURE.md`).
