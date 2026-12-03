@@ -1,104 +1,12 @@
-"""Drive the real aiogram Dispatcher with a Bot whose network layer is replaced."""
+"""Handlers end to end: the real Dispatcher fed with updates, Telegram replaced by the fake."""
 import asyncio
-import itertools
-import time
-from pathlib import Path
 from types import SimpleNamespace
 
-from aiogram import Bot
-from aiogram.types import Update
+import pytest
 
-from stickerbot.bot import build, memory_handler
-from stickerbot.config import Config
-from stickerbot.store import Store
+from stickerbot.bot import memory_handler
 
-from fakebot import FakeBot
-
-OWNER, FRIEND, RANDO = 42, 43, 44
-_upd = itertools.count(1)
-
-
-class RecBot(Bot):
-    def __init__(self, fake: FakeBot):
-        super().__init__("123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
-        self.fake = fake
-        self.sent = []
-
-    async def __call__(self, method, request_timeout=None):
-        name = type(method).__name__
-        self.sent.append((name, method))
-        f = self.fake
-        if name == "GetMe":
-            return await f.get_me()
-        if name == "GetStickerSet":
-            return await f.get_sticker_set(method.name)
-        if name == "AddStickerToSet":
-            return await f.add_sticker_to_set(method.user_id, method.name, method.sticker)
-        if name == "CreateNewStickerSet":
-            return await f.create_new_sticker_set(method.user_id, method.name, method.title, method.stickers)
-        if name == "DeleteStickerSet":
-            return await f.delete_sticker_set(method.name)
-        if name == "DeleteStickerFromSet":
-            return await f.delete_sticker_from_set(method.sticker)
-        if name == "GetFile":
-            return await f.get_file(method.file_id)
-        return True
-
-    async def download_file(self, file_path, destination=None, **kw):
-        await self.fake.download_file(file_path, destination)
-        return destination
-
-    def texts(self):
-        return [m.text for n, m in self.sent if n == "SendMessage"]
-
-    def reacts(self):
-        return [m.reaction[0].emoji for n, m in self.sent if n in ("SetMessageReaction",)]
-
-
-class H:
-    def __init__(self, tmp_path):
-        self.fake = FakeBot()
-        self.bot = RecBot(self.fake)
-        self.cfg = Config(bot_token="x", owner_id=OWNER, data_dir=tmp_path, allowed_users={FRIEND})
-        self.store = Store(self.cfg.db_path)
-        self.dp, self.h = build(self.cfg, self.bot, self.store)
-
-        async def nosleep(s):
-            pass
-        self.h.sleep = nosleep
-
-    def msg(self, user=OWNER, chat=-100, text=None, reply=None, **extra):
-        i = next(_upd)
-        m = {"message_id": i, "date": int(time.time()),
-             "chat": {"id": chat, "type": "private" if chat > 0 else "supergroup", "title": "g"},
-             "from": {"id": user, "is_bot": False, "first_name": "u"}}
-        if text:
-            m["text"] = text
-            if text.startswith("/"):
-                m["entities"] = [{"type": "bot_command", "offset": 0, "length": len(text.split()[0])}]
-        if reply:
-            m["reply_to_message"] = reply
-        m.update(extra)
-        return m
-
-    @staticmethod
-    def sticker(uid, set_name="theirs", video=False):
-        return {"sticker": {"file_id": "F" + uid, "file_unique_id": uid, "type": "regular", "width": 512,
-                            "height": 512, "is_animated": False, "is_video": video, "emoji": "😂",
-                            "set_name": set_name}}
-
-    async def send(self, m):
-        await self.dp.feed_update(self.bot, Update.model_validate({"update_id": next(_upd), "message": m}))
-        return m
-
-    async def drain(self):
-        while await self.h.run_once():
-            pass
-
-
-def run(c):
-    return asyncio.run(c)
-
+from helpers import FRIEND, OWNER, RANDO, H, run
 
 def test_group_sticker_hoovered_then_packs_status_logs(tmp_path):
     t = H(tmp_path)
@@ -226,6 +134,7 @@ def _owner_dm(t, text):
     return t.send(t.msg(user=OWNER, chat=OWNER, text=text))
 
 
+@pytest.mark.allow_delete_set
 def test_rebuild_plan_start_copy_verify_delete(tmp_path):
     t = H(tmp_path)
     t.cfg.pack_limit = 4
