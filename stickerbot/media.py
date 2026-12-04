@@ -18,7 +18,7 @@ SIDE = 512
 STATIC_MAX_BYTES = 500 * 1024
 VIDEO_MAX_BYTES = 255 * 1024
 VIDEO_MAX_SECONDS = 2.95
-SPEEDUP_LIMIT = 3.0  # clips up to 3x the limit are sped up instead of cut
+SPEEDUP_LIMIT = 1.5  # clips up to 1.5x the limit (about 4.4 s) are sped up instead of cut
 
 
 class ConversionError(Exception):
@@ -105,6 +105,23 @@ async def probe(path: Path) -> tuple[float, float, int, int]:
     return dur, fps, int(s.get("width") or 0), int(s.get("height") or 0)
 
 
+_VPX_DECODER: bool | None = None
+
+
+async def decoder_args(path: Path) -> list[str]:
+    """Input options that keep the alpha plane of a VP9 WebM: ffmpeg's built-in vp9 decoder drops it (opaque
+    black), libvpx-vp9 before `-i` keeps it. Empty for every other codec, or if this ffmpeg lacks libvpx."""
+    global _VPX_DECODER
+    if _VPX_DECODER is None:
+        rc, out, _ = await _run("ffmpeg", "-hide_banner", "-decoders")
+        _VPX_DECODER = rc == 0 and b"libvpx-vp9" in out
+    if not _VPX_DECODER:
+        return []
+    rc, out, _ = await _run("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                            "stream=codec_name", "-of", "csv=p=0", str(path))
+    return ["-c:v", "libvpx-vp9"] if rc == 0 and out.strip() == b"vp9" else []
+
+
 # (crf, max bitrate) ladder; first result under the size cap wins
 _LADDER = [(30, "700k"), (36, "450k"), (42, "300k"), (48, "180k"), (55, "110k"), (63, "60k")]
 
@@ -129,11 +146,12 @@ async def to_video(data: bytes, suffix: str = ".mp4", start: float | None = None
         tw, th = fit_size(w, h)
         filters.append(f"scale={tw}:{th}:flags=lanczos,format=yuva420p")
 
+        dec = await decoder_args(src)
         dst = Path(td) / "out.webm"
         last_size = 0
         for crf, rate in _LADDER:
             rc, _, err = await _run(
-                "ffmpeg", "-y", "-v", "error", *(["-ss", f"{start:.3f}"] if start else []), "-i", str(src),
+                "ffmpeg", "-y", "-v", "error", *(["-ss", f"{start:.3f}"] if start else []), *dec, "-i", str(src),
                 "-vf", ",".join(filters), "-t", f"{VIDEO_MAX_SECONDS}",
                 "-an", "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
                 "-crf", str(crf), "-b:v", rate, "-maxrate", rate,
