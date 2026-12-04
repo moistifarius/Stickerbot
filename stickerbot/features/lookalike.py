@@ -248,10 +248,11 @@ def setup(app) -> None:
         row = store.sticker(rid)
         if row is None:
             return "skipped", "no such sticker"
-        if db.execute("SELECT 1 FROM lookalike_done WHERE sticker_id=?", (rid,)).fetchone():
+        if db.execute("SELECT 1 FROM lookalike_done WHERE sticker_id=? AND state!='missing'", (rid,)).fetchone():
             return "dup", "already signed"
         path = app.catalog.archive_path(row)
-        if path is None:
+        if path is None:                      # remember the miss so scan() backs off instead of re-picking it forever
+            db.execute("INSERT OR REPLACE INTO lookalike_done VALUES(?,?,?,?)", (rid, row["fmt"], "missing", app.now()))
             return "skipped", "no archived file yet"
         data = await asyncio.to_thread(path.read_bytes)
         fmt = row["fmt"] or app.hoover.archive.format_of(row["archive"]) or "static"
@@ -265,15 +266,19 @@ def setup(app) -> None:
 
     app.op(OP, sign_op, priority=BACKFILL_PRIORITY)
 
+    SETTLED = ("id NOT IN (SELECT sticker_id FROM lookalike_done WHERE state!='missing' "
+               "OR ts > ?)")
+    MISSING_BACKOFF = 86400
+
     def pending() -> int:
-        return db.execute("SELECT COUNT(*) n FROM stickers WHERE archive IS NOT NULL "
-                          "AND id NOT IN (SELECT sticker_id FROM lookalike_done)").fetchone()["n"]
+        return db.execute("SELECT COUNT(*) n FROM stickers WHERE archive IS NOT NULL AND " + SETTLED,
+                          (app.now() - MISSING_BACKOFF,)).fetchone()["n"]
 
     async def scan() -> None:
         if mode == "off" or batch <= 0:
             return
-        for r in db.execute("SELECT id FROM stickers WHERE archive IS NOT NULL AND id NOT IN "
-                            "(SELECT sticker_id FROM lookalike_done) ORDER BY id LIMIT ?", (batch,)).fetchall():
+        for r in db.execute("SELECT id FROM stickers WHERE archive IS NOT NULL AND " + SETTLED + " ORDER BY id LIMIT ?",
+                            (app.now() - MISSING_BACKOFF, batch)).fetchall():
             app.enqueue(OP, {"sticker_id": r["id"]}, priority=BACKFILL_PRIORITY, dedup=f"lookalike:{r['id']}")
 
     app.hooks.on("startup", scan, owner="lookalike")

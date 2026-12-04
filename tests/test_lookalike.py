@@ -373,3 +373,41 @@ def test_fallback_when_telegram_keeps_the_bytes(tmp_path):
 
     run(go())
     assert [r["source_uid"] for r in rows(t)] == ["a"]
+
+
+def test_backprocessing_rows_with_missing_files_back_off_and_do_not_starve_the_rest(tmp_path):
+    first = mk(tmp_path, features=())
+
+    async def go1():
+        await first.h.start()
+        for u in ("a", "b", "c"):
+            await add(first, u, enc(art("open", colour=(ord(u), 90, 40))))
+        await add(first, "z", enc(art(colour=(1, 100, 200))))
+
+    run(go1())
+    first.store.db.close()
+    t = H(tmp_path, features=("lookalike",), environ={"LOOKALIKE_BACKFILL": "2"})
+    gone = t.store.db.execute("SELECT id, archive FROM stickers WHERE id<=3 ORDER BY id").fetchall()
+    for r in gone:
+        (t.h.archive.root / r["archive"]).unlink()
+
+    def state(i):
+        r = t.store.db.execute("SELECT state FROM lookalike_done WHERE sticker_id=?", (i,)).fetchone()
+        return r and r[0]
+
+    async def go():
+        await t.h.start()
+        for _ in range(3):
+            await t.app.run_task_once("lookalike-scan")
+            for _ in range(4):
+                await t.bg()
+        assert [state(i) for i in (1, 2, 3)] == ["missing"] * 3
+        assert state(4) == "ok"                                   # not starved by the three misses
+        assert t.store.queue_size() + t.store.bulk_size() == 0
+        await t.app.run_task_once("lookalike-scan")
+        assert t.store.queue_size() + t.store.bulk_size() == 0     # backed off, not re-enqueued
+        t.clock.advance(86400 + 1)
+        await t.app.run_task_once("lookalike-scan")
+        assert t.store.queue_size() + t.store.bulk_size() == 2     # retried after the back-off
+
+    run(go())
