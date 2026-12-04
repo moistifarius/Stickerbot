@@ -62,6 +62,7 @@ class FakeBot:
         self.chat_members: dict[tuple, str] = {}          # (chat_id, user_id) -> status
         self.chats: dict[int, dict] = {}
         self.dm_closed: set[int] = set()                  # users who never started the bot (Forbidden on send)
+        self.me_flags = {"can_read_all_group_messages": True, "supports_inline_queries": True}   # getMe flags (BotFather)
         self.callback_answers: list[tuple] = []
         self.inline_answers: list[tuple] = []
         self.my_commands: list[tuple] = []
@@ -131,7 +132,7 @@ class FakeBot:
 
     # -- stickers --------------------------------------------------------------
     async def get_me(self):
-        return SimpleNamespace(username=self.username, id=999)
+        return SimpleNamespace(username=self.username, id=999, **self.me_flags)
 
     async def get_sticker_set(self, name):
         self.calls.append(("get_sticker_set", name))
