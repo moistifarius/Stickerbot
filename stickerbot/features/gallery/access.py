@@ -201,9 +201,14 @@ def jwks_fetcher(timeout: float = 10.0, max_bytes: int = 256 * 1024) -> Callable
             async with session.get(url, allow_redirects=False) as resp:
                 if resp.status != 200:
                     raise ValueError(f"JWKS fetch: HTTP {resp.status}")
-                body = await resp.content.read(max_bytes + 1)
-                if len(body) > max_bytes:
-                    raise ValueError("JWKS response too large")
+                body = b""
+                while True:                          # read to EOF: one read() returns only what is buffered
+                    chunk = await resp.content.read(65536)
+                    if not chunk:
+                        break
+                    body += chunk
+                    if len(body) > max_bytes:
+                        raise ValueError("JWKS response too large")
                 return json.loads(body)
 
     return fetch

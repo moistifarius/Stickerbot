@@ -75,8 +75,8 @@ def _removed_by(value: str | None) -> str | None:
         return None
     if value.startswith("web:"):
         return value[4:]
-    if value.isdigit():
-        return "a member"
+    if re.search(r"\d{5,}", value):
+        return "a member"             # never show a numeric Telegram user id
     return value if re.fullmatch(r"[\w .:-]{1,40}", value) else "system"
 
 

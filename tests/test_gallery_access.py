@@ -213,3 +213,60 @@ def test_concurrent_requests_share_one_fetch():
         await asyncio.gather(*(v.verify(tok()) for _ in range(10)))
     run(go())
     assert slow["n"] == 1
+
+
+# ----------------------------------------------------------------------- the production fetcher (against a local server)
+def _serve(handler):
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    app = web.Application()
+    app.router.add_get("/cdn-cgi/access/certs", handler)
+    return TestServer(app)
+
+
+def _fetch_from(handler):
+    async def go():
+        async with _serve(handler) as srv:
+            url = str(srv.make_url("/cdn-cgi/access/certs"))
+            return await access.jwks_fetcher()(url)
+    return run(go())
+
+
+def test_the_real_fetcher_reads_a_body_that_arrives_in_two_chunks():
+    from aiohttp import web
+    doc = json.dumps({"keys": [K1.jwk]}).encode()
+
+    async def handler(request):
+        resp = web.StreamResponse()
+        await resp.prepare(request)
+        await resp.write(doc[:40])
+        await asyncio.sleep(0.05)                        # the rest arrives later: one read() would see half
+        await resp.write(doc[40:])
+        return resp
+    assert _fetch_from(handler) == {"keys": [K1.jwk]}
+
+
+def test_the_real_fetcher_refuses_redirects_errors_and_oversized_bodies():
+    from aiohttp import web
+
+    async def redirect(request):
+        raise web.HTTPFound("http://127.0.0.1:1/elsewhere")
+
+    async def broken(request):
+        return web.Response(status=500, text="boom")
+
+    async def huge(request):
+        return web.Response(body=b'{"keys": [], "pad": "' + b"x" * 300_000 + b'"}', content_type="application/json")
+
+    async def junk(request):
+        return web.Response(body=b"not json")
+    for handler in (redirect, broken, huge, junk):
+        with pytest.raises(Exception):
+            _fetch_from(handler)
+
+
+def test_a_failing_real_fetcher_ends_in_access_denied_not_a_crash():
+    async def fetch(url):
+        return await access.jwks_fetcher(timeout=0.5)("http://127.0.0.1:1/cdn-cgi/access/certs")   # nothing listens
+    v = AccessVerifier(ISS, [AUD], fetch, now=now)
+    denied(v, tok())

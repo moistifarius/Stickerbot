@@ -597,3 +597,41 @@ def test_every_op_ends_cleanly_for_both_outcomes_of_each_unverified_telegram_beh
                 assert item["pending"] is None and item["status"] == "active", (switch, on, i, item)
             assert (await (await s.get(f"/api/stickers/{ids[0]}")).json())["tags"] == ["xyz"]
     run(go())
+
+
+def test_a_move_that_fails_on_a_stale_listing_may_leave_a_copy_in_the_target_pack(tmp_path):
+    """Records what the core does (not the gallery): the add was sent, the listing never showed it, the job failed."""
+    t = make(tmp_path, password_env())
+
+    async def go():
+        await t.h.start()
+        t.cfg.pack_limit = 2
+        await hoover(t, "a", "b", "c")
+        ids = [sid(t, u) for u in "abc"]
+        p1, p2 = t.store.sticker(ids[0])["pack_name"], t.store.sticker(ids[2])["pack_name"]
+        t.fake.stale_get_set = True
+        before = len(t.fake.sets[p2]["stickers"])
+        async with client(t) as c:
+            s = await password_session(c, t)
+            r = await s.bulk("move", ids[1:2], to_pack=p2)
+            await t.drain(advance=True)
+            b = await (await s.get(f"/api/batches/{(await r.json())['batch']}")).json()
+            assert b["failed"] == 1 and "not visible in the listing yet" in b["errors"][0]
+            row = t.store.sticker(ids[1])
+            assert row["pack_name"] == p1                                  # the row did not move ...
+            assert len(t.fake.sets[p2]["stickers"]) == before + 1          # ... but the add had been sent: an unseen copy
+            assert row["pending"] is None
+            t.fake.stale_get_set = False
+            r = await s.bulk("move", ids[1:2], to_pack=p2)
+            await t.drain(advance=True)
+            b2 = await (await s.get(f"/api/batches/{(await r.json())['batch']}")).json()
+            row = t.store.sticker(ids[1])
+            assert b2["ok"] == 1 and row["pack_name"] == p2                # asking again looks first and adopts that copy
+            assert len(t.fake.sets[p2]["stickers"]) == before + 1 and len(t.fake.sets[p1]["stickers"]) == 1
+    run(go())
+
+
+@pytest.mark.parametrize("value,shown", [(None, None), ("", None), ("web:me@example.com", "me@example.com"), ("owner", "owner"),
+                                         ("123456789", "a member"), ("veto:123456789", "a member"), ("sys:x\ny", "system")])
+def test_removed_by_is_rendered_never_passed_through(value, shown):
+    assert api._removed_by(value) == shown

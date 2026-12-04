@@ -277,3 +277,15 @@ def test_env_fragment_lists_exactly_the_settings_the_feature_reads():
             names.add(line.split("=", 1)[0])
     assert names == seen
     assert "GALLERY_TOKEN=" in lines and "GALLERY_ENABLED=0" in lines
+
+
+def test_the_owner_sees_the_gallery_line_in_status_through_the_dispatcher(tmp_path):
+    t = make(tmp_path, password_env(GALLERY_ENABLED="1"))
+
+    async def go():
+        await t.app.start()
+        await t.dm(hp.OWNER, "/status")
+        text = "\n".join(t.bot.texts())
+        assert "gallery: on (password), 0 open web batches" in text
+        await t.app.close()
+    run(go())

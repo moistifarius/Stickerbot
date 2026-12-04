@@ -11,7 +11,7 @@ switches (`copies_keep_uid`, `add_merges_silently`, `edits_change_ids`, `stale_g
 | 2 | Do the edit methods change `file_id` (the `retag` op)? | the core looks the id up again by uid; the gallery addresses stickers by catalogue id only | same |
 | 3 | Is the LAST sticker of a pack deletable? | the core defers that delete anyway; an admin sees `Still in Telegram` on the removed sticker until the pack gets its next sticker | same |
 | 4 | Does a deleted sticker leave friends' "recently used"? | the confirmation text says "may stay"; the sentence can be dropped | the sentence stays |
-| 5 | Is `getStickerSet` stale right after a move? | the move ends `ok` | the move job fails with `add to <pack> not visible in the listing yet`; the page shows that text and the sticker stays where it was; ask again later |
+| 5 | Is `getStickerSet` stale right after a move? | the move ends `ok` | the move job fails with `add to <pack> not visible in the listing yet` and the page shows that text. The row stays in its old pack, but the add had already been sent, so an unseen copy may sit in the target pack. Asking again once the listing is current looks first, adopts that copy and finishes the move without adding a second (`test_a_move_that_fails_on_a_stale_listing...`). Until then the target pack holds an extra copy that the catalogue does not know about (core behaviour) |
 | 6 | Does a repeated add of an identical sticker merge (restore, move)? | the batch ends `ok`; nothing is lost | same (the core owns the look-first rule) |
 | 7 | How are the 64 keyword characters counted? | the core's fitter decides; the gallery shows the keywords the bot computes, labelled `Telegram keywords` | a refusal is the core's to flag; the tags stay in our own index |
 

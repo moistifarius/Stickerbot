@@ -381,6 +381,7 @@
       for (;;) {
         await new Promise((r) => setTimeout(r, 1000));
         const b = await api(`/api/batches/${batch}`);
+        if (b.done && b.cancelled > 0) break;      // undone: the Undo toast already said what happened
         let text = `${b.op}: ${b.ok + b.dup + b.failed} of ${b.total} done`;
         if (b.failed) text += `, ${b.failed} failed: ${reasons(b.errors)}`;
         if (!state.undo || b.done) toast(text, !b.done);
