@@ -204,18 +204,28 @@ def test_move_uploads_from_the_archive_then_removes_the_old_copy_even_if_it_was_
         c = t.store.sticker(ident(t, "c"))
         old_uid = c["pack_uid"]
         batch = t.app.request("move", [c["id"]], by="gallery", args={"to_pack": PACK})
-        await t.drain(advance=True)
+        await t.drain()                                         # (no clock advance: the unlink waits for real time)
         row = t.store.sticker(c["id"])
         assert row["pack_name"] == PACK and row["status"] == "active" and row["pending"] is None
         assert row["pack_uid"] != old_uid and row["pack_uid"] in [s.file_unique_id for s in t.fake.sets[PACK]["stickers"]]
         assert t.app.batch_info(batch)["ok"] == 1
         assert t.store.sticker_for_uid(old_uid)["id"] == c["id"]    # the old uid still maps to the row
-        # the old copy was pack 2's only sticker: its delete waits, then runs after the next add there
-        assert [s.file_unique_id for s in t.fake.sets[PACK2]["stickers"]] == [old_uid] and pending(t) == 1
-        await post(t, "d")
-        assert [s.file_unique_id for s in t.fake.sets[PACK2]["stickers"]] != [old_uid]
-        assert old_uid not in [s.file_unique_id for s in t.fake.sets[PACK2]["stickers"]] and pending(t) == 0
+        # the old copy was pack 2's only sticker: its unlink waits, then runs once the pack has another add
+        for _ in range(3):
+            await t.bg()
+        assert [s.file_unique_id for s in t.fake.sets[PACK2]["stickers"]] == [old_uid] and pending(t) == 0
+        unlink = t.store.db.execute("SELECT * FROM jobs WHERE op='unlink'").fetchone()
+        assert unlink is not None and unlink["not_before"] > t.clock.now()
+        t.fake.files["Fd"] = webp_bytes("white")
+        await t.send(t.msg(user=RANDO, **t.sticker("d")))        # pack 2 now has another sticker
+        await t.drain()
+        for _ in range(3):
+            await t.bg()
+        assert old_uid not in [s.file_unique_id for s in t.fake.sets[PACK2]["stickers"]]
+        assert len(t.fake.sets[PACK2]["stickers"]) == 1 and t.store.db.execute(
+            "SELECT COUNT(*) FROM jobs WHERE op='unlink'").fetchone()[0] == 0
         assert len(t.fake.sets[PACK]["stickers"]) == 2
+        assert t.store.pack(PACK)["count"] == 2 and t.store.pack(PACK2)["count"] == 1   # counts follow the right pack
 
     run(go())
     assert len(calls(t, "create")) == 2                          # nothing was created by the move
@@ -296,5 +306,26 @@ def test_restore_command_goes_through_the_worker_and_busy_is_reported(tmp_path):
         assert any("already being handled" in x for x in t.bot.texts())
         await t.drain(advance=True)
         assert t.store.sticker(row_id)["status"] == "active"
+
+    run(go())
+
+
+def test_a_moved_row_can_be_removed_and_restored_without_the_old_copy_interfering(tmp_path):
+    t = _two_packs(tmp_path)
+
+    async def go():
+        await t.h.start()
+        await post(t, "a", "b", "c")                            # pack 1: a b (full), pack 2: c
+        await t.h.remove_row(ident(t, "b"))
+        c = ident(t, "c")
+        t.app.request("move", [c], by="gallery", args={"to_pack": PACK})
+        await t.drain()
+        assert pending(t) == 0                                  # nothing of the move sits in pending_deletes
+        await t.send(t.msg(text="/undo"))                       # removes c from pack 1 (it has 2 stickers: now)
+        assert t.store.sticker(c)["status"] == "removed"
+        await t.send(t.msg(text=f"/restore {c}"))
+        await t.drain()
+        row = t.store.sticker(c)
+        assert row["status"] == "active" and row["pack_uid"] in [s.file_unique_id for s in t.fake.sets[row["pack_name"]]["stickers"]]
 
     run(go())

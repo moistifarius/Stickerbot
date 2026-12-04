@@ -664,12 +664,12 @@ class Hoover:
                 return BLOCKED, verdict.detail or "blocked"
             if verdict.kind == "similar":
                 ctx.notes["similar_to"] = verdict.row_id
-        await self.hooks.prepare(ctx)
-        if ctx.kind == "media":
-            try:
+        try:
+            await self.hooks.prepare(ctx)
+            if ctx.kind == "media":
                 await self.hooks.transform(ctx)
-            except HookAbort as e:   # the feature says adding the media unchanged would be wrong
-                raise Permanent(str(e) or "aborted by a hook") from e
+        except HookAbort as e:   # the feature says adding the media unchanged would be wrong
+            raise Permanent(str(e) or "aborted by a hook") from e
 
         upload = ctx.kind != "sticker"
         last_err = ""
@@ -714,6 +714,7 @@ class Hoover:
             job["_row_id"] = rid
             await self.hooks.fire("added", self.store.sticker(rid), ctx)
             await self._flush_deletes(placed.pack)
+            self._wake_unlinks(placed.pack)
             return OK, placed.pack
         raise Permanent(last_err or "gave up")
 
@@ -1105,10 +1106,20 @@ class Hoover:
             return pack, True
         return pack, False
 
-    def _defer_delete(self, row_id: int, pack: str, pack_uid: str | None = None, file_id: str | None = None) -> None:
-        self.store.db.execute(
-            "INSERT OR IGNORE INTO pending_deletes(sticker_id, pack_name, pack_uid, file_id) VALUES(?,?,?,?)",
-            (row_id, pack, pack_uid, file_id))
+    def _defer_delete(self, row_id: int, pack: str) -> None:
+        self.store.db.execute("INSERT OR IGNORE INTO pending_deletes(sticker_id, pack_name) VALUES(?,?)", (row_id, pack))
+
+    def queue_unlink(self, pack: str, file_id: str | None, uid: str | None) -> None:
+        """Queue the BULK `unlink` op that deletes one sticker (matched by file id, else uid) from a pack: used for
+        dropped copies and for the old copy left behind by a move. Never deletes a pack's last sticker."""
+        self.store.enqueue({"pack": pack, "file_id": file_id or "", "uid": uid or ""}, priority=BULK,
+                           dedup=f"unlink:{pack}:{file_id or uid}", op="unlink")
+        self.wake.set()
+
+    def _wake_unlinks(self, pack: str) -> None:
+        """The pack got another sticker: unlinks that waited for it may run now."""
+        self.store.db.execute("UPDATE jobs SET not_before=0 WHERE op='unlink' AND json_extract(payload, '$.pack')=?",
+                              (pack,))
 
     async def remove(self, pack_file_id: str, pack_uid: str) -> str:
         """Remove by pack ids (a lasting removal: the catalogue row stays, status removed)."""
@@ -1118,10 +1129,9 @@ class Hoover:
         await self.tg(lambda: self.bot.delete_sticker_from_set(sticker=pack_file_id), "delete")
         return ""
 
-    async def _delete_from_listing(self, row, sset, uid: str | None = None) -> None:
-        uid = uid or row["pack_uid"]
-        match = [s for s in sset.stickers if uid and s.file_unique_id == uid] or \
-                [s for s in sset.stickers if not uid and row["pack_file_id"] and s.file_id == row["pack_file_id"]]
+    async def _delete_from_listing(self, row, sset) -> None:
+        match = [s for s in sset.stickers if row["pack_uid"] and s.file_unique_id == row["pack_uid"]] or \
+                [s for s in sset.stickers if row["pack_file_id"] and s.file_id == row["pack_file_id"]]
         if not match:
             return  # already gone from the pack
         await self.tg(lambda: self.bot.delete_sticker_from_set(sticker=match[0].file_id), "delete")
@@ -1134,23 +1144,21 @@ class Hoover:
 
     async def _flush_deletes(self, pack: str) -> None:
         """Deferred deletes of a pack's last sticker, now that the pack has another one."""
-        pend = self.store.db.execute(
-            "SELECT sticker_id, pack_uid FROM pending_deletes WHERE pack_name=?", (pack,)).fetchall()
+        pend = self.store.db.execute("SELECT sticker_id FROM pending_deletes WHERE pack_name=?", (pack,)).fetchall()
         if not pend:
             return
         try:
             sset = await self.get_set(pack)
             for p in pend:
                 row = self.store.sticker(p["sticker_id"])
-                orphan = p["pack_uid"]   # an old copy left behind by a move: the row itself is active
-                if row is None or (not orphan and row["status"] != "removed"):
+                if row is None or row["status"] != "removed":
                     # row gone, or restored / revived meanwhile: this delete must NOT run
                     self.store.db.execute("DELETE FROM pending_deletes WHERE sticker_id=?", (p["sticker_id"],))
                     continue
                 if sset is not None:
                     if len(sset.stickers) <= 1:
                         return   # still the pack's only sticker: wait for another add
-                    await self._delete_from_listing(row, sset, uid=orphan)
+                    await self._delete_from_listing(row, sset)
                     sset = await self.get_set(pack)
                 self.store.db.execute("DELETE FROM pending_deletes WHERE sticker_id=?", (p["sticker_id"],))
         except Exception as e:  # noqa: BLE001 - try again after the next add
@@ -1222,9 +1230,12 @@ class Hoover:
         m = self._inflight(op, key)
         if m and m["pack"] == name:     # an earlier attempt of this job may have been applied: look first
             new = await self._new_since(name, set(m["before"]))
-            self._clear_inflight(op, key)
             if new:
+                self._clear_inflight(op, key)
                 return new
+            if m.get("sent"):           # the send itself succeeded earlier: it IS applied, the listing just lags
+                raise Transient(f"add to {name} not visible in the listing yet")
+            self._clear_inflight(op, key)
         sset = await self.get_set(name)
         if sset is None:
             raise TelegramBadRequest(_METHOD, "Bad Request: STICKERSET_INVALID")
@@ -1236,6 +1247,8 @@ class Hoover:
                 try:
                     await self.tg(lambda: self.bot.add_sticker_to_set(
                         user_id=self.cfg.owner_id, name=name, sticker=inp), f"add to {name}", retry_net=False)
+                    # a definite success: from here on it is never sent again, whatever the listing shows
+                    self.store.inflight_put(op, key, {"pack": name, "before": sorted(before), "sent": True})
                     break
                 except Ambiguous as e:
                     log.warning("%s; looking before resending", e)
@@ -1252,7 +1265,7 @@ class Hoover:
             raise
         if new is None:
             new = await self._new_since(name, before)   # a Transient here keeps the marker: the retry looks first
-        if not new:   # the send succeeded but the listing does not show it yet: keep the marker, retry later
+        if not new:   # the send succeeded but the listing does not show it yet: keep the marker (sent), retry later
             raise Transient(f"add to {name} not visible in the listing yet")
         self._clear_inflight(op, key)
         return new
@@ -1358,6 +1371,7 @@ class Hoover:
             count = len(sset) or row["count"] + 1
             self.store.set_kind_count(name, count, pk.cap)
             last = new[-1] if new else None
+            self._wake_unlinks(name)
             return Added(name, False, last.file_id if last else "", last.file_unique_id if last else "", count)
         raise Permanent("could not find a pack with room")
 
@@ -1408,17 +1422,21 @@ class Hoover:
         n = len(sset.stickers) if sset else 0
         return Added(pack, False, last.file_id if last else "", last.file_unique_id if last else "", n)
 
-    async def _drop(self, pack: str, file_id: str) -> str:
+    async def _drop(self, pack: str, file_id: str | None, uid: str | None = None) -> str:
         sset = await self.get_set(pack)
-        if sset is None or not any(s.file_id == file_id for s in sset.stickers):
+        match = [s for s in (sset.stickers if sset else []) if (file_id and s.file_id == file_id)] or \
+                [s for s in (sset.stickers if sset else []) if uid and s.file_unique_id == uid]
+        if not match:
             return "gone"
         if len(sset.stickers) <= 1:
             return "last"      # never delete a pack's last sticker
-        await self.tg(lambda: self.bot.delete_sticker_from_set(sticker=file_id), "delete")
+        await self.tg(lambda: self.bot.delete_sticker_from_set(sticker=match[0].file_id), "delete")
+        n = len(sset.stickers) - 1
         kp = self.store.kind_pack(pack)
         if kp is not None:
-            self.store.set_kind_count(pack, len(sset.stickers) - 1, self.kinds[kp["kind"]].cap if kp["kind"] in self.kinds
-                                      else self.cfg.pack_limit)
+            self.store.set_kind_count(pack, n, self.kinds[kp["kind"]].cap if kp["kind"] in self.kinds else self.cfg.pack_limit)
+        elif self.store.pack(pack) is not None:
+            self.store.set_pack_count(pack, n, self.cfg.pack_limit)
         return "deleted"
 
     async def drop_from(self, pack: str, file_id: str) -> bool:
@@ -1428,7 +1446,7 @@ class Hoover:
 
     async def _op_unlink(self, payload: dict) -> tuple[str, str]:
         """Delete a dropped copy from its kind pack. The pack's last sticker waits (up to 14 days)."""
-        res = await self._drop(payload["pack"], payload["file_id"])
+        res = await self._drop(payload["pack"], payload.get("file_id"), payload.get("uid"))
         if res == "last":
             st = payload.setdefault("_state", {})
             st.setdefault("first", self.now())

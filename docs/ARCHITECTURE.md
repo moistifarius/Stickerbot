@@ -47,13 +47,13 @@ def setup(app):                      # called once at start-up; raise = the feat
     app.enqueue("hello-op", {"n": 1}, dedup="hello:1")
 
     app.hooks.on("added", lambda row, ctx: None)       # see Hooks
-    app.store.ensure("CREATE TABLE IF NOT EXISTS hello_log(id INTEGER PRIMARY KEY, note TEXT);")
+    app.ensure("CREATE TABLE IF NOT EXISTS hello_log(id INTEGER PRIMARY KEY, note TEXT);")   # names must start with the feature name
     app.services["hello"] = object()                   # feature-to-feature calls
 ```
 
 Features load in sorted order. `FEATURES_DISABLED=a,b` skips them. A feature whose import or `setup` raises
 is logged and skipped, and its hooks, commands, ops, routers, periodic tasks, shutdown callbacks, alert sinks
-and services are rolled back. Routers are attached to the dispatcher only after every `setup` returned.
+and services are rolled back (also status lines, callback / inline / kv claims, op owners and pack kinds). Routers are attached to the dispatcher only after every `setup` returned.
 
 ### `App`
 
@@ -174,8 +174,7 @@ Startup imports every sticker already in our packs and queues a paced backfill t
 
 More columns: `removed_by`, `removed_reason` (who / why, from `remove_row(row_id, by, reason)`; shown by `/removed`) and `pending`
 (`remove|restore|move|retag` while a request for the row is queued or running, else NULL). `tags` is a comma-separated lowercase list.
-`pending_deletes(sticker_id, pack_name, pack_uid, file_id)`: with `pack_uid` set the row is an OLD COPY left behind by a move (the
-sticker row itself is active); otherwise it is the row's own deferred delete.
+`pending_deletes(sticker_id, pack_name)`: the row's own deferred Telegram delete (only runs while the row is still `removed`).
 
 Convenience for features (`app.catalog`): `update(row_id, **cols)` (validated against `store.CATALOGUE_COLS`, fires `changed` once;
 use it instead of `store.update_sticker`, which does not), `by_uid(uid)` (source, pack, alias or copy uid), `archive_path(row) -> Path | None`
@@ -231,15 +230,16 @@ app.catalog.drop_copy(copy_id)                                         # row gon
 * `key` names ONE mutation (e.g. `"bestof:<sticker_id>:<n>"`): it keys the look-first marker (`inflight:kadd|kcreate|krepl:<key>`), so
   a retry of the same job never adds twice, and other jobs cannot clobber it. Rolls over on a full pack. `OwnerUnreachable`, `Transient`
   and `Permanent` mean what they mean for the main stream. `add_to_kind` never returns an unidentified sticker: if the send worked but
-  the listing does not show it yet it raises `Transient` with the marker kept, so the retry only looks. `replace_in` counts the send as
+  the listing does not show it yet it raises `Transient`; the marker is then flagged `sent`, so every retry only looks and NEVER resends
+  (after 8 retries the job fails, with the sticker in the pack). `replace_in` counts the send as
   applied when the pack's uid SET differs from the set before it (replacing a sticker with an identical document is a harmless no-op).
 * Upload copies from archive bytes (`BufferedInputFile`), never by the main copy's file_id. Whether Telegram gives a copy its own
   `file_unique_id` is unverified (live check 10): `add_copy` links the copy's uid to the original in `sticker_uids` either way, so a
   member sending the copy counts toward the original's `use_count` and is never hoovered as a new sticker. If the copy IS the same
   document (copy uid == the main `pack_uid`), `drop_copy` refuses to delete it from Telegram (it could take the main one) and raises an
   alert instead.
-* `Hoover.remove_row` drops every copy of the row (queueing the `unlink` ops, which never delete a pack's last sticker: they wait,
-  up to 14 days) and fires `removed`.
+* `Hoover.remove_row` drops every copy of the row (queueing the `unlink` ops, which never delete a pack's last sticker: they wait, up to 14 days, and wake as soon as
+  the pack gets another add) and fires `removed`.
 * Custom-emoji packs: `sticker_type="custom_emoji"`, `cap=200`. The fake records the type and its 200 limit.
 
 **Requests (`stickerbot/ops.py`).** Core ops, run by the one worker so they are serialised with adds:
@@ -248,7 +248,7 @@ app.catalog.drop_copy(copy_id)                                         # row gon
 |---|---|---|
 | `remove` | `sticker_id, by, reason` | `Hoover.remove_row` (copies, deferred last sticker, `removed` hook) |
 | `restore` | `sticker_id, by` | cancel a pending delete, else re-add from the archive with `force` |
-| `move` | `sticker_id, by, to_pack` | upload from the archive into an EXISTING main pack (look-first), repoint the row, delete the old copy (deferred if it is its pack's last sticker); never creates a pack |
+| `move` | `sticker_id, by, to_pack` | upload from the archive into an EXISTING main pack (look-first), repoint the row, queue a BULK `unlink` of the old copy (it waits while that copy is its pack's last sticker, and runs as soon as the pack gets another add); never creates a pack |
 | `retag` | `sticker_id, by, emoji?, tags?, add_tags?, remove_tags?` | catalogue (`catalog.update`) + Telegram emoji list and keywords |
 
 * `app.request(op, ids, *, by, args=None, priority=5, delay=0) -> batch_id`: ONE transaction. Raises `ops.Unknown(ids)` (no such row, or

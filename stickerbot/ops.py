@@ -235,22 +235,19 @@ class Requests:
             self.h.save_job(job)
         n = state["new"]
         old = {"pack_name": row["pack_name"], "pack_uid": row["pack_uid"], "pack_file_id": row["pack_file_id"]}
+        if "old" not in state:
+            state["old"] = old
+            self.h.save_job(job)
+        old = state["old"]
         self.store.update_sticker(sid, pack_name=to, pack_file_id=n["file_id"], pack_uid=n["uid"])
         self.store.link_uids(sid, pack_uid=n["uid"])
         self.store.mark_seen(n["uid"])
         listing = self.store.get(f"listing:{to}", [])
         self.store.set_pack_count(to, len(listing) or tp["count"] + 1, self.app.cfg.pack_limit)
         self.h.hooks.changed(sid)
-        try:   # the old copy; never delete a pack's last sticker, never fail the move over it
-            sset = await self.h.get_set(old["pack_name"])
-            if sset is not None:
-                if len(sset.stickers) <= 1:
-                    self.h._defer_delete(sid, old["pack_name"], old["pack_uid"], old["pack_file_id"])
-                else:
-                    await self.h._delete_from_listing(old, sset, uid=old["pack_uid"])
-        except Exception as e:  # noqa: BLE001
-            log.warning("move #%d: could not delete the old copy now (%s); queued", sid, e)
-            self.h._defer_delete(sid, old["pack_name"], old["pack_uid"], old["pack_file_id"])
+        # the old copy goes through the BULK `unlink` op: it never deletes a pack's last sticker (it waits until the
+        # pack has another one) and survives a Telegram outage; the sticker row itself is already repointed
+        self.h.queue_unlink(old["pack_name"], old["pack_file_id"], old["pack_uid"])
         return OK, to
 
     async def _retag(self, job: dict) -> tuple[str, str]:

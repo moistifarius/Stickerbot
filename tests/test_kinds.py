@@ -389,3 +389,25 @@ def test_a_copy_with_its_own_uid_queues_the_delete(tmp_path):
     job = t.store.db.execute("SELECT * FROM jobs WHERE op='unlink'").fetchone()
     assert job["priority"] >= 9 and t.app.catalog.copy(cid) is None
     assert t.store.sticker_for_uid(added.file_unique_id)["id"] == row["id"]   # the alias stays: usage still counts
+
+
+def test_a_stale_listing_after_a_good_send_never_makes_the_retry_send_again(tmp_path):
+    from stickerbot.engine import Transient
+    t = H(tmp_path)
+    kinds(t)
+
+    async def go():
+        await t.h.start()
+        await t.h.add_to_kind("bestof", up("red"), "k:1")
+        t.fake.stale_get_set = True                              # the listing cannot show our next add yet
+        for _ in range(3):                                       # three job retries
+            with pytest.raises(Transient):
+                await t.h.add_to_kind("bestof", up("blue"), "k:2")
+        assert len(calls(t, "add")) == 1 and t.store.inflight_get("kadd", "k:2")["sent"] is True
+        t.fake.stale_get_set = False
+        got = await t.h.add_to_kind("bestof", up("blue"), "k:2")  # the listing caught up: found, not resent
+        assert got.file_unique_id and len(calls(t, "add")) == 1
+        assert t.store.inflight_get("kadd", "k:2") is None
+
+    run(go())
+    assert len(t.fake.sets[BEST]["stickers"]) == 2

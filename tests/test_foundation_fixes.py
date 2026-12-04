@@ -767,3 +767,22 @@ def test_catalog_conveniences_by_uid_archive_path_top_page(tmp_path):
     t.store.update_sticker(a["id"], use_count=5, last_used=20)
     assert [r["source_uid"] for r in cat.top(2, 1)] == ["a", "b"] and cat.top(10, 6) == []
     assert [r["source_uid"] for r in cat.page(2)] == ["a", "b"] and [r["source_uid"] for r in cat.page(2, 2)] == ["c"]
+
+
+def test_hook_abort_from_prepare_is_a_clean_failure_too(tmp_path):
+    outcomes = []
+
+    def setup(app):
+        async def prep(ctx):
+            raise HookAbort("no keywords possible")
+        app.hooks.on("prepare", prep)
+        app.hooks.on("outcome", lambda job, o, d: outcomes.append((o, d)))
+
+    t = H(tmp_path, features=[("demo", setup)])
+
+    async def go():
+        await t.h.start()
+        await post(t, "a")
+
+    run(go())
+    assert outcomes == [("fail", "no keywords possible")] and t.fake.sets == {} and t.store.queue_size() == 0

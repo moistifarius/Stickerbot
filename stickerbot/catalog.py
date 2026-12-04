@@ -279,11 +279,9 @@ class Catalog:
                               f"{c['pack_name']} is the same document as the main sticker; left on Telegram.",
                               key=f"copy-same-doc:{copy_id}")
             return False
-        if not c["file_id"]:
+        if not c["file_id"] and not c["uid"]:
             return False
-        self.store.enqueue({"pack": c["pack_name"], "file_id": c["file_id"], "uid": c["uid"]}, priority=BULK,
-                           dedup=f"unlink:{c['pack_name']}:{c['file_id']}", op="unlink")
-        self.h.wake.set()
+        self.h.queue_unlink(c["pack_name"], c["file_id"], c["uid"])
         return True
 
     # -- usage ---------------------------------------------------------------------

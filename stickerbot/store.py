@@ -87,11 +87,6 @@ ADD_COLUMNS = [
     ("stickers", "removed_reason", "TEXT"),
     ("stickers", "pending", "TEXT"),           # name of a queued request op (remove|restore|move|retag), else NULL
 ]
-# Columns of tables that SCHEMA_V22 creates (applied after it)
-ADD_COLUMNS_LATE = [
-    ("pending_deletes", "pack_uid", "TEXT"),   # set: delete THIS sticker (an old copy after a move), not the row's own
-    ("pending_deletes", "file_id", "TEXT"),
-]
 CATALOGUE_COLS = {c for t, c, _ in ADD_COLUMNS if t == "stickers"} | {
     "source_uid", "pack_name", "pack_file_id", "pack_uid", "added_at"}
 
@@ -123,7 +118,7 @@ CREATE TABLE IF NOT EXISTS autodelete (
 );
 CREATE TABLE IF NOT EXISTS burned_names (name TEXT PRIMARY KEY, idx INTEGER);
 CREATE TABLE IF NOT EXISTS pending_deletes (
-    sticker_id INTEGER PRIMARY KEY, pack_name TEXT NOT NULL, pack_uid TEXT, file_id TEXT
+    sticker_id INTEGER PRIMARY KEY, pack_name TEXT NOT NULL
 );
 -- packs of a feature-registered kind (bestof, emoji ...): NOT the main `packs` stream
 CREATE TABLE IF NOT EXISTS kind_packs (
@@ -180,7 +175,6 @@ class Store:
         self.db.executescript(SCHEMA)
         self._add_columns(ADD_COLUMNS)
         self.db.executescript(SCHEMA_V22)
-        self._add_columns(ADD_COLUMNS_LATE)
         # fix-ups, safe to repeat
         self.db.execute("UPDATE stickers SET ord=id WHERE ord IS NULL")
         self.db.execute("INSERT OR IGNORE INTO sticker_uids(uid, sticker_id, kind) "
