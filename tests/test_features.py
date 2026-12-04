@@ -418,3 +418,21 @@ def test_clip_start_set_by_a_transform_reaches_the_video_conversion(tmp_path, mo
 
     run(go())
     assert got == {"start": 4.5, "suffix": ".mp4"}
+
+
+def test_keywords_set_by_an_identify_hook_reach_the_telegram_call(tmp_path):
+    def setup(app):
+        async def identify(ctx):
+            ctx.keywords = ["cat", "funny"]
+        app.hooks.on("identify", identify)
+
+    t = make(tmp_path, ("demo", setup))
+
+    async def go():
+        await t.h.start()
+        await t.send(t.msg(user=RANDO, **t.sticker("a")))
+        await t.send(t.msg(user=RANDO, **t.sticker("b")))
+        await t.drain()
+
+    run(go())
+    assert [s.keywords for s in t.fake.sets[PACK]["stickers"]] == [["cat", "funny"], ["cat", "funny"]]

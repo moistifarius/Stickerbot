@@ -127,13 +127,18 @@ def test_trust_members_flag(tmp_path):
 
 def test_every_command_denies_every_lower_role(tmp_path):
     """Walk the registry: a user below the command's role never reaches the handler."""
+    import itertools
     t = H(tmp_path, trust_members=False)
     called = []
+    strangers = itertools.count(5000)         # a NEW stranger each time: speaking in the group makes you a member
+
+    def who(role):
+        return {"anyone": lambda: next(strangers), "member": lambda: OTHER, "trusted": lambda: FRIEND,
+                "owner": lambda: OWNER}[role]()
 
     async def go():
         await t.h.start()
         await t.send(t.msg(user=OTHER, text="hello"))           # OTHER is a member
-        who = {"anyone": RANDO, "member": OTHER, "trusted": FRIEND, "owner": OWNER}
         for spec in list(t.app.commands.values()):
             async def spy(*a, _n=spec.name):
                 called.append(_n)
@@ -143,13 +148,14 @@ def test_every_command_denies_every_lower_role(tmp_path):
                 if RANK[role] >= RANK[spec.role]:
                     continue
                 before = len(called)
-                for chat in (GROUP, who[role]):                     # in the group and in a DM
-                    await t.send(t.msg(user=who[role], chat=chat, text=f"/{spec.name} x"))
+                for chat in ("group", "dm", "foreign"):
+                    u = who(role)
+                    cid = {"group": GROUP, "dm": u, "foreign": -555}[chat]
+                    await t.send(t.msg(user=u, chat=cid, text=f"/{spec.name} x"))
                 assert len(called) == before, (spec.name, role)
-            # and the right role does get through
+            # and the right role does get through (in the group; an `anyone` command also for a member in a DM)
             before = len(called)
-            await t.send(t.msg(user=who[spec.role], chat=GROUP if spec.role != "anyone" else GROUP,
-                               text=f"/{spec.name} x"))
+            await t.send(t.msg(user=who(spec.role), text=f"/{spec.name} x"))
             assert len(called) == before + 1, spec.name
 
     run(go())

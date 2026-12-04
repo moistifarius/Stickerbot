@@ -10,6 +10,6 @@ Facts that only a run against live Telegram can prove. Each has a safe fallback 
 | 4 | Does a delete of a pack's LAST sticker fail, or delete the pack? | deferral is merely cautious | unchanged: the delete waits until the pack's next add (never risks the pack) |
 | 5 | Exact error text for an owner who never pressed Start | matched by `errors.is_owner_unreachable` | an unknown 400/403 fails the job with the text shown; add the string to `errors.py` |
 | 6 | Does `createNewStickerSet` on a deleted name say "already occupied"? | the name is burned and the next index is used | any other text fails the job; add the string to `errors.py` |
-| 7 | Do edit methods (keywords, emoji, position) change `file_id`? | stored file ids are refreshed from the next re-read | edits are re-sent by uid after a re-read, never by a stored id alone |
+| 7 | Do edit methods (keywords, emoji, position) change `file_id`? | a stored `pack_file_id` can go stale after an edit; the removal and backfill code already look the id up again from the pack listing by uid | same: nothing relies on a stored file id alone (no feature edits stickers yet; the edit helper is `hoover.edit`) |
 | 8 | Is the bot allowed to react with every emoji in `app.REACTION_EMOJI`? | none needed | `app.react` returns False and logs; nothing breaks |
 | 9 | Does the bot see all group messages (privacy mode off) so `members` fills? | roles work as designed | members only appear when they use a command or tap a button; set TRUST_MEMBERS=0 and use ALLOWED_USERS |

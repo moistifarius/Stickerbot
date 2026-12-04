@@ -227,3 +227,55 @@ def test_rebuild_moves_existing_rows_instead_of_duplicating_them(tmp_path):
     assert all(r["pack_name"] in live for r in rows)                                 # nothing points at a deleted pack
     live_uids = {s.file_unique_id for p in t.fake.sets.values() for s in p["stickers"]}
     assert all(r["pack_uid"] in live_uids for r in rows)
+
+
+def test_import_over_v21_rows_with_empty_pack_ids_keeps_them_and_undo_refuses(tmp_path):
+    """v2.1 sometimes recorded rows whose pack ids could not be read. They stay as they are (we cannot
+    know which listing entry they were); the import adds the listed sticker as its own row (a known twin)."""
+    t = H(tmp_path)
+    t.fake.sets[PACK] = {"title": "S", "stickers": [ns("u1"), ns("u2")]}
+    a = t.store.record_sticker("src_a", PACK, "pf_u1", "u1", added_at=5.0)
+    b = t.store.record_sticker("src_b", PACK, "", "", added_at=6.0)       # refresh had failed
+
+    async def go():
+        await t.h.start()
+        assert t.store.sticker(b)["status"] == "active" and t.store.sticker(b)["pack_uid"] == ""
+        assert t.store.sticker_for_uid("src_b")["id"] == b                # its source uid still resolves
+        rows = t.store.db.execute("SELECT id, pack_uid, origin FROM stickers ORDER BY id").fetchall()
+        assert [(r["pack_uid"], r["origin"]) for r in rows] == [("u1", None), ("", None), ("u2", "import")]
+        c = t.store.record_sticker("src_c", PACK, "", "", added_at=7.0)   # the latest add has no usable ids
+        await t.send(t.msg(text="/undo"))
+        return c
+
+    c = run(go())
+    assert any("Nothing to undo" in x for x in t.bot.texts())
+    assert t.store.sticker(c)["status"] == "active" and not [x for x in t.fake.calls if x[0] == "delete"]
+
+
+@pytest.mark.allow_delete_set
+def test_rebuild_does_not_copy_a_removed_sticker_whose_delete_is_deferred(tmp_path):
+    t = H(tmp_path)
+    t.cfg.pack_limit = 4
+    t.fake.limit = 4
+    t.fake.sets["stickies_1_by_hooverbot"] = {"title": "S1", "stickers": [ns("old1")]}
+    t.fake.sets["stickies_2_by_hooverbot"] = {"title": "S2", "stickers": [ns("old2"), ns("old3")]}
+    for u in ("old1", "old2", "old3"):
+        t.fake.files["pf_" + u] = webp_bytes()
+
+    async def go():
+        await t.h.start()
+        t.store.db.execute("UPDATE packs SET full=1 WHERE name='stickies_2_by_hooverbot'")   # so /undo sees pack 1 as current
+        row = t.store.sticker_for_uid("old1")
+        await t.h.remove_row(row["id"])                              # the pack's only sticker: delete deferred
+        assert t.store.db.execute("SELECT COUNT(*) FROM pending_deletes").fetchone()[0] == 1
+        await t.dm(OWNER, "/rebuild plan")
+        await t.dm(OWNER, "/rebuild start")
+        await t.drain(advance=True)
+        await t.dm(OWNER, "/rebuild delete yes")
+
+    run(go())
+    texts = t.bot.texts()
+    assert any("2 stickers" in x and "Rebuild plan" in x for x in texts)      # the removed one is not counted
+    assert t.store.sticker_for_uid("old1")["status"] == "removed"
+    assert sum(len(s["stickers"]) for s in t.fake.sets.values()) == 2          # and not in the new pack
+    assert t.store.db.execute("SELECT COUNT(*) FROM pending_deletes").fetchone()[0] == 0

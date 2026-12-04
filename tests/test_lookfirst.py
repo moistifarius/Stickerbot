@@ -213,3 +213,93 @@ def test_edits_are_idempotent_and_simply_retried_on_network_errors(tmp_path):
     run(go())
     assert t.fake.sets[PACK]["stickers"][0].keywords == ["cat", "pet"]
     assert len(calls(t, "set_keywords")) == 3                      # two failures, then the retry that worked
+
+
+def _reads_fail_after_a_send(t, kind, n=6):
+    """get_sticker_set fails (network) once a `kind` request has been made: the usual picture in an outage."""
+    real = t.fake.get_sticker_set
+    left = {"n": n}
+
+    async def flaky(name):
+        if any(c[0] == kind for c in t.fake.calls) and left["n"] > 0:
+            left["n"] -= 1
+            raise net()
+        return await real(name)
+    t.fake.get_sticker_set = flaky
+
+
+def test_add_applied_and_the_reread_also_fails_is_still_one_copy_after_the_retry(tmp_path):
+    t = H(tmp_path)
+
+    async def go():
+        await t.h.start()
+        await post(t, "a")
+        _reads_fail_after_a_send(t, "add")
+        t.fake.fail_after["add"] = [net()]                           # applied, reply lost...
+        await post(t, "b")                                           # ...and the look-first re-read keeps failing
+
+    run(go())
+    assert sticker_count(t) == 2 and len(calls(t, "add")) == 1        # a made the pack; b was sent ONCE, never blindly resent
+    assert t.store.sticker_for_uid("b")["status"] == "active" and t.store.get("inflight") is None
+    assert t.h.stats["ok"] == 2 and t.store.queue_size() == 0
+
+
+def test_create_applied_and_the_reread_also_fails_is_not_added_twice_after_the_retry(tmp_path):
+    t = H(tmp_path)
+
+    async def go():
+        await t.h.start()
+        _reads_fail_after_a_send(t, "create")
+        t.fake.fail_after["create"] = [net()]
+        await post(t, "a")
+
+    run(go())
+    assert list(t.fake.sets) == [PACK] and sticker_count(t) == 1     # not adopted-and-added-again
+    assert len(calls(t, "create")) == 1 and calls(t, "add") == []
+    assert t.store.is_seen("a") and t.store.pack(PACK) is not None and t.store.get("inflight") is None
+
+
+def test_in_flight_marker_survives_a_restart(tmp_path):
+    t = H(tmp_path)
+
+    async def go():
+        await t.h.start()
+        await post(t, "a")
+        _reads_fail_after_a_send(t, "add", n=100)                    # reads never work in this "run"
+        t.fake.fail_after["add"] = [net()]
+        await t.send(t.msg(user=RANDO, **t.sticker("b")))
+        await t.h.run_once()                                         # deferred: marker written, nothing resent
+        assert t.store.queue_size() == 1 and t.store.get("inflight")["uid"] == "b"
+        assert len(calls(t, "add")) == 1                            # b was sent once (a made the pack)
+
+    run(go())
+    t2 = H(tmp_path)                                                 # "restart": same database, reads work again
+    t2.fake.sets = t.fake.sets
+    t2.fake.deleted_names = t.fake.deleted_names
+
+    async def go2():
+        await t2.h.start()
+        await t2.drain(advance=True)
+
+    run(go2())
+    assert sticker_count(t2) == 2 and len(calls(t2, "add")) == 0     # the retry only looked, never sent
+    assert t2.store.get("inflight") is None
+
+
+def test_manual_addition_is_not_mistaken_for_our_add(tmp_path):
+    from types import SimpleNamespace as NS
+    t = H(tmp_path)
+
+    async def go():
+        await t.h.start()
+        await post(t, "a")
+        # the owner adds a sticker by hand; our next add reads the pack first (fresh `before`) ...
+        t.fake.sets[PACK]["stickers"].append(NS(file_id="hand", file_unique_id="hand_uid", type="regular",
+                                                is_animated=False, is_video=False, emoji="🙂", keywords=[]))
+        await t.h.start()                                             # ... because discovery re-reads the packs
+        t.fake.fail_next["add"] = [net()]                             # NOT applied
+        await post(t, "b")
+
+    run(go())
+    assert sticker_count(t) == 3 and t.store.is_seen("b")            # b really landed (resent), hand sticker kept
+    assert len(calls(t, "add")) == 2                                  # the failed attempt and the resend
