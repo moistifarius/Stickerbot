@@ -4,6 +4,9 @@ Hooks (all async except `changed`):
   admit(msg, job) -> reason | None     run at enqueue (msg given) AND in the worker right before the add
                                        (msg None). A raising hook refuses (fail closed).
   identify(ctx) -> Verdict | None      first non-None verdict wins (same | similar | blocked); verdicts only
+  render(ctx) -> bytes | None          jobs with `job["render"]` (a picture made by a feature, no file to download): the
+                                       first callback that returns bytes wins; its exceptions propagate (Permanent /
+                                       Transient end or retry the job); `identify` is skipped for such jobs
   prepare(ctx)                         ALL callbacks run (by order), after identify and before transform, for
                                        both kinds: where keywords / emoji are set (ctx.keywords, ctx.emoji_list)
   transform(ctx)                       media jobs: may replace ctx.data / ctx.clip_start; ordered by `order`
@@ -26,12 +29,12 @@ from .errors import HookAbort
 
 log = logging.getLogger("stickerbot")
 
-NAMES = ("admit", "identify", "prepare", "transform", "added", "archived", "outcome", "removed", "startup", "changed")
+NAMES = ("admit", "identify", "render", "prepare", "transform", "added", "archived", "outcome", "removed", "startup", "changed")
 
 # Seconds a hook may take (None = no limit). A timeout is logged and treated like an exception:
 # fail-open, except `admit`, which refuses. Override per hook with `on(..., timeout=...)`.
 DEFAULT_TIMEOUTS: dict[str, float | None] = {
-    "transform": 120.0, "startup": 30.0, "added": 15.0, "outcome": 15.0, "removed": 15.0,
+    "render": 60.0, "transform": 120.0, "startup": 30.0, "added": 15.0, "outcome": 15.0, "removed": 15.0,
 }
 
 
@@ -137,6 +140,14 @@ class Hooks:
                 continue
             if v is not None:
                 return v
+        return None
+
+    async def render(self, ctx: Ctx) -> bytes | None:
+        """First callback that returns bytes. NOT exception-isolated: Permanent / Transient must reach the worker."""
+        for fn in self._list("render"):
+            data = await self._call("render", fn, ctx)
+            if data is not None:
+                return data
         return None
 
     async def prepare(self, ctx: Ctx) -> None:

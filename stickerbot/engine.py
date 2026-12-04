@@ -636,7 +636,11 @@ class Hoover:
         ctx.emoji_list = telegram_emoji_list(job.get("emoji") or self.cfg.default_emoji,
                                              default=self.cfg.default_emoji)
         ctx.source_title = await self.source_title(ctx.source_set)
-        if job.get("from_archive"):
+        if job.get("render") and ctx.data is None:   # a picture made by a feature (quote): nothing to download
+            ctx.data = await self.hooks.render(ctx)
+            if ctx.data is None:
+                raise Permanent(f"no renderer for {job['render']!r}")
+        elif job.get("from_archive"):
             ctx.data = self.archive.read(job["from_archive"])
         if ctx.data is None:
             try:
@@ -654,7 +658,7 @@ class Hoover:
                 revive = revive or again
                 if revive and self.catalog.restore_in_place(revive):
                     return self._restored_in_place(revive, job)
-        verdict = await self.hooks.identify(ctx)
+        verdict = None if job.get("render") else await self.hooks.identify(ctx)   # a rendered picture is never a look-alike
         if verdict is not None:
             if verdict.kind == "same":
                 if verdict.row_id and (r := self.store.sticker(verdict.row_id)):

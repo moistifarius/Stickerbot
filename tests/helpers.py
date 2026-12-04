@@ -127,7 +127,7 @@ class RecBot(Bot):
         return [m.text for n, m in self.sent if n == "SendMessage"]
 
     def reacts(self):
-        return [m.reaction[0].emoji for n, m in self.sent if n == "SetMessageReaction"]
+        return [m.reaction[0].emoji if m.reaction else None for n, m in self.sent if n == "SetMessageReaction"]
 
 
 # --------------------------------------------------------------------------- update builders

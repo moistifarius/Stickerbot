@@ -258,7 +258,7 @@ class FakeBot:
 
     # -- chat side ---------------------------------------------------------------
     async def set_message_reaction(self, chat_id, message_id, reaction):
-        self.reactions.append((chat_id, message_id, reaction[0].emoji))
+        self.reactions.append((chat_id, message_id, reaction[0].emoji if reaction else None))   # [] clears
 
     def _new_message(self, chat_id, text, **kw):
         from aiogram.exceptions import TelegramForbiddenError
