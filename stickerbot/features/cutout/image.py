@@ -4,12 +4,14 @@ from __future__ import annotations
 import io
 from dataclasses import dataclass
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageFilter, ImageOps
 
 MAX_SIDE = 1024
 MAX_PIXELS = 64_000_000
 MASK_MIN, MASK_MAX = 0.02, 0.98     # foreground share outside this range = useless mask
 ALPHA_FG, ALPHA_BOX = 128, 16
+HARDEN_LO, HARDEN_HI = 70, 185      # alpha below LO becomes clear, above HI opaque, a short ramp between
+TRIM_FRINGE = True                  # drop a 1 px ring at the edge (the halo of leftover background)
 MARGIN, MARGIN_MIN = 0.02, 4
 
 
@@ -61,6 +63,17 @@ def prepare(data: bytes) -> Prepared:
         raise Unreadable(type(e).__name__) from e
 
 
+def harden(a: Image.Image) -> Image.Image:
+    """The model's mask is soft: low values leave a haze of background, a wide ramp leaves a halo.
+    Squeeze it with a levels curve, trim a 1 px fringe, then soften the edge by a hair so it is not jagged."""
+    span = HARDEN_HI - HARDEN_LO
+    lut = [0 if v <= HARDEN_LO else 255 if v >= HARDEN_HI else round(255 * (v - HARDEN_LO) / span) for v in range(256)]
+    a = a.point(lut)
+    if TRIM_FRINGE:
+        a = a.filter(ImageFilter.MinFilter(3))
+    return a.filter(ImageFilter.GaussianBlur(0.7))
+
+
 def finish(result: bytes, size: tuple[int, int]) -> bytes:
     """The server's RGBA PNG -> checked, cropped to the subject (with a small margin), re-encoded without metadata."""
     try:
@@ -73,6 +86,8 @@ def finish(result: bytes, size: tuple[int, int]) -> bytes:
     rgba = im.convert("RGBA")
     w, h = rgba.size
     a = rgba.getchannel("A")
+    a = harden(a)
+    rgba.putalpha(a)
     fg = sum(a.histogram()[ALPHA_FG:]) / (w * h)
     if fg < MASK_MIN or fg > MASK_MAX:
         raise UselessMask()

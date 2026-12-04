@@ -2,7 +2,7 @@
 import io
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from stickerbot.features.cutout import image
 from support_cutout import subject_png
@@ -71,3 +71,15 @@ def test_finish_rejects_bad_results():
     Image.new("RGBA", (10, 10)).save(buf, "WEBP")
     with pytest.raises(image.BadResult):
         image.finish(buf.getvalue(), (10, 10))
+
+
+def test_harden_removes_haze_and_halo_keeps_the_subject():
+    a = Image.new("L", (100, 100), 0)
+    ImageDraw.Draw(a).rectangle((10, 10, 29, 29), fill=60)            # faint haze: background the model half believed in
+    ImageDraw.Draw(a).rectangle((50, 50, 89, 89), fill=255)           # the subject
+    ImageDraw.Draw(a).rectangle((46, 46, 93, 93), outline=130, width=2)   # a soft halo ring around it
+    h = image.harden(a)
+    assert h.getpixel((20, 20)) == 0                                  # haze gone
+    assert h.getpixel((70, 70)) == 255                                # subject untouched
+    assert h.getpixel((46, 70)) < 40                                  # halo ring mostly gone
+    assert h.getpixel((52, 70)) > 200                                 # the subject's own edge survives
