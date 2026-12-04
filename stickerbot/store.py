@@ -173,7 +173,10 @@ class Store:
     def migrate(self) -> None:
         """Bring any older database (v2.1 shape included) up to date. Additive and idempotent."""
         self.db.executescript(SCHEMA)
+        legacy_queue = "op" not in {r["name"] for r in self.db.execute("PRAGMA table_info(jobs)")}
         self._add_columns(ADD_COLUMNS)
+        if legacy_queue:
+            self._stamp_legacy_jobs()
         self.db.executescript(SCHEMA_V22)
         # fix-ups, safe to repeat
         self.db.execute("UPDATE stickers SET ord=id WHERE ord IS NULL")
@@ -182,6 +185,23 @@ class Store:
         self.db.execute("INSERT OR IGNORE INTO sticker_uids(uid, sticker_id, kind) "
                         "SELECT pack_uid, id, 'pack' FROM stickers WHERE pack_uid<>''")
         self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+    def _stamp_legacy_jobs(self) -> None:
+        """Jobs queued by v2.1 carry no `origin` and no `user_id`, and the guard refuses origin-less jobs.
+        They were admitted when queued, so stamp them once, on the upgrade (only a database that has no
+        `jobs.op` column yet is a v2.1 one): group jobs count as hoovered, everything else as an explicit
+        request. Never touches rows created by this version."""
+        for row in self.db.execute("SELECT id, payload FROM jobs").fetchall():
+            try:
+                job = json.loads(row["payload"])
+            except ValueError:
+                continue
+            if not isinstance(job, dict) or job.get("origin"):
+                continue
+            chat = job.get("chat_id")
+            job["origin"] = "rebuild" if job.get("rebuild") else \
+                "hoover" if isinstance(chat, int) and chat < 0 else "command"
+            self.db.execute("UPDATE jobs SET payload=? WHERE id=?", (json.dumps(job), row["id"]))
 
     def _add_columns(self, cols) -> None:
         for table, col, ddl in cols:

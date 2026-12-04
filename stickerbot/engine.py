@@ -373,7 +373,7 @@ class Hoover:
                 return InputSticker(sticker=job["file_id"], format=fmt, emoji_list=ctx.emoji_list, **kw), ctx.data
             data = ctx.data if ctx.data is not None else await self._download(job["file_id"])
             if fmt == "static":
-                body, fname = media.to_static(data)
+                body, fname = await asyncio.to_thread(media.to_static, data)
             elif fmt == "video":
                 body, fname = await media.to_video(data, ".webm"), "sticker.webm"
             else:  # animated .tgs: upload as-is
@@ -384,7 +384,7 @@ class Hoover:
         data = ctx.data if ctx.data is not None else await self._download(job["file_id"])
         try:
             if job["media"] in ("photo", "image"):
-                body, fname = media.to_static(data)
+                body, fname = await asyncio.to_thread(media.to_static, data)
             else:
                 body = await media.to_video(data, job.get("suffix") or ".mp4", start=ctx.clip_start)
                 fname = "sticker.webm"

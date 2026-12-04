@@ -63,6 +63,9 @@ def test_v21_database_upgrades_with_all_rows_preserved(tmp_path):
         now = dump(s.db, table)
         assert len(now) == len(rows), table
         for o, n in zip(rows, now):
+            if table == "jobs":      # the upgrade only ADDS an `origin` to a queued job's payload (see below)
+                o, n = dict(o, payload=json.loads(o["payload"])), dict(n, payload=json.loads(n["payload"]))
+                n["payload"].pop("origin", None)
             assert all(n[k] == v for k, v in o.items()), (table, o, n)   # every old value intact
 
     # new columns exist with the documented defaults; unknown stays NULL
@@ -124,3 +127,29 @@ def test_enqueue_dedup_and_priority_order(tmp_path):
     assert s.next_job_row()["id"] == b
     s.finish_job(b)
     assert s.next_job_row(bulk_ok=False) is None and s.next_job_row()["op"] == "backfill"
+
+
+def test_v21_queued_jobs_are_stamped_so_the_guard_still_admits_them(tmp_path):
+    """v2.1 jobs have no origin and no user_id; the guard refuses origin-less jobs, so the upgrade stamps them."""
+    from helpers import GROUP, H, OWNER, run
+    p = tmp_path / "old" / "stickerbot.db"
+    p.parent.mkdir()
+    make_v21(p)
+    db = sqlite3.connect(p)
+    legacy = [{"kind": "sticker", "uid": "g1", "file_id": "F1", "format": "static", "chat_id": GROUP, "message_id": 7},
+              {"kind": "sticker", "uid": "d1", "file_id": "F2", "format": "static", "chat_id": OWNER, "batch": "b"},
+              {"kind": "sticker", "uid": "r1", "file_id": "F3", "format": "static", "rebuild": True, "chat_id": None}]
+    db.executemany("INSERT INTO jobs(payload,created) VALUES(?,?)", [(json.dumps(j), 1.0) for j in legacy])
+    db.commit()
+    db.close()
+    s = Store(p)
+    got = {j["uid"]: j for j in (json.loads(r["payload"]) for r in s.db.execute("SELECT payload FROM jobs"))}
+    assert [got[u]["origin"] for u in ("g1", "d1", "r1")] == ["hoover", "command", "rebuild"]
+    assert "origin" not in got["q1"] or got["q1"]["origin"] == "command"      # the older fixture job (no chat) too
+    s.db.close()
+    again = Store(p)                                                          # second open changes nothing
+    assert json.loads(again.db.execute("SELECT payload FROM jobs WHERE id=3").fetchone()["payload"])["origin"] == "hoover"
+    h = H(tmp_path / "new")
+    for u in ("g1", "d1", "r1"):
+        assert run(h.app._guard(got[u], None)) is None, u
+    assert run(h.app._guard({k: v for k, v in got["d1"].items() if k != "origin"}, None)) == "not allowed in DM"
