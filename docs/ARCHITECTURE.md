@@ -96,6 +96,7 @@ All async (except `changed`), every call exception-isolated; the protective `adm
 |---|---|---|
 | `admit` | `(msg, job) -> reason or None` | at enqueue (`msg` given) AND in the worker right before the add (`msg` None) |
 | `identify` | `(ctx) -> Verdict or None` | `Verdict("same"/"similar"/"blocked", row_id, detail)`; first non-None wins. VERDICTS ONLY: keep keyword code out of it (a `similar` verdict from one feature would stop the others). `/steal` (`force`) overrides `blocked` |
+| `render` | `(ctx) -> bytes or None` | jobs with `job["render"]` set (a picture a feature draws; kind `media`, `media: "image"`, a `uid` of the feature's choosing, no `file_id`): the first callback that returns bytes supplies `ctx.data` instead of a download. Not exception-isolated (`Permanent` fails the job, `Transient` retries it); `identify` is skipped for these jobs; `transform`, `prepare` and the sha256 check still run |
 | `prepare` | `(ctx)` | EVERY callback runs (by `order`), after `identify` and before `transform`, for sticker and media jobs. This is where `ctx.keywords` and `ctx.emoji_list` are set. `HookAbort` ends the job |
 | `transform` | `(ctx)` | MEDIA jobs only, ordered by the integer `order`; may replace `ctx.data` / `ctx.clip_start`. Fail-open, except `HookAbort` |
 | `added` | `(row, ctx)` | after the catalogue row is written |
