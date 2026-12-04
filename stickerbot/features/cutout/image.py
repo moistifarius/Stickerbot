@@ -1,0 +1,88 @@
+"""Before and after ComfyUI: shrink the upload, check and crop the result. Pillow only, synchronous."""
+from __future__ import annotations
+
+import io
+from dataclasses import dataclass
+
+from PIL import Image, ImageOps
+
+MAX_SIDE = 1024
+MAX_PIXELS = 64_000_000
+MASK_MIN, MASK_MAX = 0.02, 0.98     # foreground share outside this range = useless mask
+ALPHA_FG, ALPHA_BOX = 128, 16
+MARGIN, MARGIN_MIN = 0.02, 4
+
+
+class TooBig(Exception):
+    pass
+
+
+class Unreadable(Exception):
+    pass
+
+
+class UselessMask(Exception):
+    pass
+
+
+class BadResult(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Prepared:
+    png: bytes                 # what is uploaded: RGB PNG, long side <= MAX_SIDE, no metadata
+    size: tuple[int, int]
+    had_alpha: bool            # the source has transparent pixels
+
+
+def prepare(data: bytes) -> Prepared:
+    try:
+        im = Image.open(io.BytesIO(data))
+        im.seek(0)
+        if im.width * im.height > MAX_PIXELS:
+            raise TooBig()
+        im = ImageOps.exif_transpose(im)
+        had_alpha = False
+        if im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info:
+            rgba = im.convert("RGBA")
+            had_alpha = rgba.getchannel("A").getextrema()[0] < 255
+            rgb = Image.alpha_composite(Image.new("RGBA", rgba.size, (255, 255, 255, 255)), rgba).convert("RGB")
+        else:
+            rgb = im.convert("RGB")
+        rgb.thumbnail((MAX_SIDE, MAX_SIDE), Image.LANCZOS)
+        rgb.info = {}                      # no EXIF / ICC profile / dpi goes to the server
+        buf = io.BytesIO()
+        rgb.save(buf, "PNG", compress_level=1)
+        return Prepared(buf.getvalue(), rgb.size, had_alpha)
+    except TooBig:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise Unreadable(type(e).__name__) from e
+
+
+def finish(result: bytes, size: tuple[int, int]) -> bytes:
+    """The server's RGBA PNG -> checked, cropped to the subject (with a small margin), re-encoded without metadata."""
+    try:
+        im = Image.open(io.BytesIO(result))
+        im.load()
+    except Exception as e:  # noqa: BLE001
+        raise BadResult(type(e).__name__) from e
+    if im.format != "PNG" or im.size != size:
+        raise BadResult("format or size")
+    rgba = im.convert("RGBA")
+    w, h = rgba.size
+    a = rgba.getchannel("A")
+    fg = sum(a.histogram()[ALPHA_FG:]) / (w * h)
+    if fg < MASK_MIN or fg > MASK_MAX:
+        raise UselessMask()
+    box = a.point(lambda v: 255 if v >= ALPHA_BOX else 0).getbbox()
+    if box is None:
+        raise UselessMask()
+    m = max(MARGIN_MIN, round(MARGIN * max(box[2] - box[0], box[3] - box[1])))
+    box = (max(0, box[0] - m), max(0, box[1] - m), min(w, box[2] + m), min(h, box[3] + m))
+    out = rgba.crop(box)
+    out.info = {}
+    buf = io.BytesIO()
+    out.save(buf, "PNG", compress_level=1)
+    return buf.getvalue()
