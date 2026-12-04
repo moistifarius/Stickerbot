@@ -179,6 +179,7 @@ class Hoover:
         self._bg_tasks: set = set()
         self._bulk_after = 0.0
         self._unsure_packs: set[str] = set()   # packs whose last post-add listing could not identify our sticker
+        self._pack_locks: dict[str, asyncio.Lock] = {}   # one delete-from-pack decision at a time per pack
         # injection points the App replaces (silent sends, validated reactions, noise rule)
         self.guards: list[Callable[[dict, Any], Awaitable[str | None]]] = []
         self.react_fn: Callable[..., Awaitable] | None = None
@@ -188,6 +189,11 @@ class Hoover:
 
     def now(self) -> float:
         return self.store.now()
+
+    def _pack_lock(self, pack: str) -> asyncio.Lock:
+        """Serialises "look at the pack, then delete from it" so two removals can never both see 2 stickers and
+        empty the pack between them (handlers, the worker and the periodic flush run concurrently)."""
+        return self._pack_locks.setdefault(pack, asyncio.Lock())
 
     # ------------------------------------------------------------------ calls
     async def tg(self, make: Callable[[], Awaitable], what: str = "call", *, retry_net: bool = True) -> Any:
@@ -1100,14 +1106,15 @@ class Hoover:
             self.catalog.drop_copy(c["id"])
         pack = row["pack_name"]
         try:
-            sset = await self.get_set(pack)
-            if sset is None:
-                return pack, False
-            if len(sset.stickers) <= 1:
-                self._defer_delete(row_id, pack)
-                log.info("#%d is the last sticker of %s: Telegram delete deferred until the next add", row_id, pack)
-                return pack, True
-            await self._delete_from_listing(row, sset)
+            async with self._pack_lock(pack):
+                sset = await self.get_set(pack)
+                if sset is None:
+                    return pack, False
+                if len(sset.stickers) <= 1:
+                    self._defer_delete(row_id, pack)
+                    log.info("#%d is the last sticker of %s: Telegram delete deferred until the next add", row_id, pack)
+                    return pack, True
+                await self._delete_from_listing(row, sset)
         except (Transient, Ambiguous, TelegramNetworkError, TelegramServerError) as e:
             self._defer_delete(row_id, pack)
             log.warning("#%d: Telegram delete failed (%s); recorded, will retry", row_id, redact(str(e)))
@@ -1156,19 +1163,20 @@ class Hoover:
         if not pend:
             return
         try:
-            sset = await self.get_set(pack)
-            for p in pend:
-                row = self.store.sticker(p["sticker_id"])
-                if row is None or row["status"] != "removed":
-                    # row gone, or restored / revived meanwhile: this delete must NOT run
+            async with self._pack_lock(pack):
+                sset = await self.get_set(pack)
+                for p in pend:
+                    row = self.store.sticker(p["sticker_id"])
+                    if row is None or row["status"] != "removed":
+                        # row gone, or restored / revived meanwhile: this delete must NOT run
+                        self.store.db.execute("DELETE FROM pending_deletes WHERE sticker_id=?", (p["sticker_id"],))
+                        continue
+                    if sset is not None:
+                        if len(sset.stickers) <= 1:
+                            return   # still the pack's only sticker: wait for another add
+                        await self._delete_from_listing(row, sset)
+                        sset = await self.get_set(pack)
                     self.store.db.execute("DELETE FROM pending_deletes WHERE sticker_id=?", (p["sticker_id"],))
-                    continue
-                if sset is not None:
-                    if len(sset.stickers) <= 1:
-                        return   # still the pack's only sticker: wait for another add
-                    await self._delete_from_listing(row, sset)
-                    sset = await self.get_set(pack)
-                self.store.db.execute("DELETE FROM pending_deletes WHERE sticker_id=?", (p["sticker_id"],))
         except Exception as e:  # noqa: BLE001 - try again after the next add
             log.warning("Deferred delete in %s failed: %s", pack, redact(str(e)))
 
@@ -1431,6 +1439,10 @@ class Hoover:
         return Added(pack, False, last.file_id if last else "", last.file_unique_id if last else "", n)
 
     async def _drop(self, pack: str, file_id: str | None, uid: str | None = None) -> str:
+        async with self._pack_lock(pack):
+            return await self._drop_locked(pack, file_id, uid)
+
+    async def _drop_locked(self, pack: str, file_id: str | None, uid: str | None) -> str:
         sset = await self.get_set(pack)
         match = [s for s in (sset.stickers if sset else []) if (file_id and s.file_id == file_id)] or \
                 [s for s in (sset.stickers if sset else []) if uid and s.file_unique_id == uid]

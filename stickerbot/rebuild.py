@@ -191,6 +191,13 @@ class Rebuilder:
             return (f"Check failed: the new packs hold {new_total} stickers on Telegram but {total} were "
                     f"copied. I won't delete anything.")
         names = st["old"]
+        marks = ",".join("?" * len(names))
+        left = self.store.db.execute(
+            f"SELECT COUNT(*) FROM stickers WHERE status='active' AND pack_name IN ({marks})", list(names)).fetchone()[0] \
+            if names else 0
+        if left:
+            return (f"{left} active stickers still live in the old packs (not copied). "
+                    f"I won't delete anything; /rebuild cancel and start again, or /rebuild keep.")
         if not confirm:
             return (f"✅ Verified: the new packs hold {new_total} stickers (copied {total}).\n"
                     f"This will DELETE {len(names)} old packs for everyone who installed them; their "

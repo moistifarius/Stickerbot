@@ -274,8 +274,12 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
             row = store.sticker_by_pack_uid(target.file_unique_id, active_only=True)
             if row:
                 await hoover.remove_row(row["id"], by=f"user:{uid(msg)}", reason="remove")
-            else:
-                await hoover.tg(lambda: bot.delete_sticker_from_set(sticker=target.file_id), "delete")
+            else:   # not in the catalogue: still never empty a pack (a pack's last sticker stays)
+                dropped = await hoover.drop_from(target.set_name, target.file_id)
+                if not dropped:
+                    await app.respond(msg, "I did not delete that one: it is the last sticker of its pack, "
+                                           "or it is already gone.")
+                    return
         except TelegramBadRequest as e:
             await app.respond(msg, f"Telegram said: <code>{html.escape(e.message)}</code>")
             return

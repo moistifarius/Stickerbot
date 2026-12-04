@@ -168,8 +168,8 @@ class App:
     async def _guard(self, job: dict, msg: Any) -> str | None:
         """Built-in admit: fail closed until a group is bound; DMs only for owner/trusted/members."""
         origin = job.get("origin")
-        if not origin or origin in ("rebuild", "gallery", "command"):
-            return None
+        if origin in ("rebuild", "gallery", "command"):
+            return None            # explicit requests: the command layer already checked who may ask
         chat, user = job.get("chat_id"), job.get("user_id")
         private = bool(job.get("private")) or (chat is not None and chat > 0)
         if private:
