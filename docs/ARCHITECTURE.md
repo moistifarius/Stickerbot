@@ -116,8 +116,11 @@ A job whose op is not registered (feature switched off) is kept and re-checked h
 ### Look-first
 
 `add` and `create` are never blindly resent after a network error, 5xx or timeout (the request may have been
-applied): the pack is re-read and the request is resent only if there is no trace of it (more stickers than we
-knew, or an id we do not know). Edits (keywords, emoji, title, thumbnail, position) are idempotent: use
+applied): the pack is re-read and the request is resent only if there is no trace of it (a sticker whose id was
+not in the listing last seen before the send). The send is recorded in a one-slot marker (`inflight`) BEFORE it is
+made and cleared only on a definite result, so a job retried after a failed re-read (or a restart) looks first too.
+A sticker added by hand between two of our adds can be mistaken for ours (rare; the marker's "before" list is
+refreshed first when our last add could not be identified). Edits (keywords, emoji, title, thumbnail, position) are idempotent: use
 `hoover.edit(lambda: bot.set_sticker_keywords(...), "what")`, which retries. Flood waits are logged with their
 `retry_after`. A deleted pack name is never reused (`burned_names`, `store.next_pack_index()`). If the owner
 never pressed Start, jobs stay queued and the owner gets one alert.
