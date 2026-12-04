@@ -27,6 +27,11 @@ def boot(t, *coros):
     return run(go())
 
 
+def test_the_loader_finds_the_feature():
+    from stickerbot.features import discover
+    assert "search" in discover()
+
+
 def test_ensure_ddl_accepted_and_idempotent(tmp_path):
     t = ss.mk(tmp_path)
     t2 = ss.mk(tmp_path)                                   # same database again: setup twice raises nothing
@@ -281,8 +286,6 @@ def test_service_ids_best_first_limit_offset_before(tmp_path):
 
 
 def test_service_never_raises_and_ignores_inline_filters(tmp_path):
-    t = ss.mk(tmp_path, ) if False else None
-    import os
     t = H(tmp_path, features=("search",), environ={"INLINE_FORMATS": "static"})
 
     async def go():
@@ -296,7 +299,7 @@ def test_service_never_raises_and_ignores_inline_filters(tmp_path):
     assert svc("") == [a]                                              # suspect + format filter are inline-only
     for text in ('"', "\x00", None, "from:" * 100):
         assert isinstance(svc(text), list)
-    assert svc(5) == [] or isinstance(svc(5), list)                    # wrong type: still no exception
+    assert svc(5) == []                                                # wrong type: still no exception
     t.store.db.execute("DROP TABLE search_emoji")
     assert svc("🐱") == []                                              # broken index: [] not an exception
 

@@ -47,11 +47,13 @@ CREATE TABLE IF NOT EXISTS search_dirty (
     sticker_id INTEGER PRIMARY KEY,
     failures   INTEGER NOT NULL DEFAULT 1
 );
-CREATE VIEW IF NOT EXISTS search_live AS
+DROP VIEW IF EXISTS search_live;
+CREATE VIEW search_live AS
     SELECT id, pack_file_id AS file_id, pack_name, COALESCE(fmt, 'static') AS format,
            use_count, COALESCE(ord, id) AS ord, adder_id AS added_by
     FROM stickers
     WHERE status = 'active' AND dup_of IS NULL AND missing_since IS NULL
+      AND (pending IS NULL OR pending <> 'remove')
       AND pack_file_id IS NOT NULL AND pack_file_id <> ''
 """
 # a recreate drops only the derived tables (never the picks or the suspect list)

@@ -92,6 +92,20 @@ def test_inline_no_group_bound_owner_and_allowed_only(tmp_path):
     assert len(owner.results) == 2 and len(allowed.results) == 2 and stale.results == []
 
 
+def test_inline_trust_members_does_not_open_the_gate_without_a_bound_group(tmp_path):
+    t = H(tmp_path, group=None, features=("search",), trust_members=True)
+
+    async def go():
+        await started(t)
+        seed(t, 1)
+        t.store.db.execute("INSERT INTO members(user_id,in_group,source,first_seen,last_seen) VALUES(?,1,'x',0,0)", (RANDO,))
+        assert t.app.role_of(RANDO) == "trusted"            # the role says trusted; the gate does not follow it
+        return await ss.ask(t, "", user=RANDO), await ss.ask(t, "", user=OWNER)
+
+    stale, owner = run(go())
+    assert stale.results == [] and len(owner.results) == 1
+
+
 def test_inline_member_who_left_is_denied_and_query_does_not_make_a_member(tmp_path):
     t = ss.mk(tmp_path)
 
@@ -183,7 +197,7 @@ def test_reindex_is_owner_only(tmp_path):
             await t.send(t.msg(user=u, text="/reindex"))
             await t.dm(u, "/reindex")
         sent = [x for x in t.bot.sent[n:] if x[0] in ("SendMessage", "SetMessageReaction")]
-        assert not [x for x in sent if "reindex" in str(getattr(x[1], "text", "")).lower() or "Search index" in str(getattr(x[1], "text", ""))]
+        assert sent == []
         assert t.store.get("search:rebuilt") == before
 
     run(go())
@@ -328,7 +342,7 @@ def test_inline_settings_are_clamped(tmp_path):
     assert read_settings(Config(bot_token=hp.TOKEN, owner_id=OWNER, environ={"INLINE_RECENTS": "-3"})).recents == 0
 
 
-def test_inline_removed_sticker_is_gone_once_removed(tmp_path):
+def test_inline_removed_sticker_gone_before_worker_runs(tmp_path):
     t = ss.mk(tmp_path)
 
     async def go():
@@ -336,10 +350,11 @@ def test_inline_removed_sticker_is_gone_once_removed(tmp_path):
         a = await ss.add(t, "rm1", emoji="🐱")
         b = await ss.add(t, "rm2", emoji="🐱")
         assert set(ss.ids(await ss.ask(t, "🐱"))) == {a, b}
-        t.app.request("remove", [a], by="owner")
-        await t.drain(advance=True)
-        assert t.store.sticker(a)["status"] == "removed"
+        t.app.request("remove", [a], by="owner")                      # queued; the worker has NOT run
+        assert t.store.sticker(a)["status"] == "active" and t.store.sticker(a)["pending"] == "remove"
         assert ss.ids(await ss.ask(t, "🐱")) == [b]
+        await t.drain(advance=True)
+        assert t.store.sticker(a)["status"] == "removed" and ss.ids(await ss.ask(t, "🐱")) == [b]
 
     run(go())
 
@@ -530,6 +545,7 @@ def test_dead_copy_telegram_still_accepts_the_dead_file_id(tmp_path):
         t.fake.sets[PACK]["stickers"] = [s for s in t.fake.sets[PACK]["stickers"] if s.file_unique_id != t.store.sticker(a)["pack_uid"]]
         assert set(ss.ids(await ss.ask(t, "🐱"))) == {a, b}              # accepted: no refusal, no suspect
         assert suspects(t) == {}
+        t.clock.advance(2000)                                             # older than any listing cache
         t.app.enqueue("search-resync", {"pack": PACK}, priority=0)
         await t.drain()
         return a, b
@@ -548,6 +564,7 @@ def test_dead_copy_telegram_rejects_the_dead_file_id(tmp_path):
         b = await ss.add(t, "dd2", emoji="🐱")
         dead = t.store.sticker(a)["pack_file_id"]
         t.fake.sets[PACK]["stickers"] = [s for s in t.fake.sets[PACK]["stickers"] if s.file_id != dead]
+        t.clock.advance(2000)
         t.fake.answer_inline_query = _rejecting(t, {dead})
         await ss.ask(t, "🐱")                                            # refused: the user sees one blank answer
         assert t.fake.inline_answers == []
@@ -583,8 +600,6 @@ def test_repeat_rejection_is_strike2_with_clock_hold_and_delayed_resync(tmp_path
         return ids
 
     run(go())
-    job = t.store.db.execute("SELECT not_before FROM jobs WHERE op='search-resync'").fetchone()
-    assert job is None or job["not_before"] >= 1000          # (a delayed job, or one already run)
 
 
 def test_resync_delay_for_repeat_is_hold_minus_a_minute(tmp_path):
@@ -697,3 +712,58 @@ def test_bad_page_alert_fields_are_numbers_only(tmp_path):
     run(go())
     body = [x for x in t.bot.texts() if "refused a result page" in x][0]
     assert "secret" not in body and "pkf" not in body and "stickies" not in body
+
+
+def test_cancelled_remove_request_offers_the_sticker_again(tmp_path):
+    t = ss.mk(tmp_path)
+
+    async def go():
+        await started(t)
+        a = await ss.add(t, "cr1", emoji="🐱")
+        batch = t.app.request("remove", [a], by="owner", delay=60)
+        assert ss.ids(await ss.ask(t, "🐱")) == []
+        t.app.cancel_batch(batch)
+        assert ss.ids(await ss.ask(t, "🐱")) == [a]
+
+    run(go())
+
+
+def test_resync_refreshes_a_changed_file_id_and_frees_the_page(tmp_path):
+    t = ss.mk(tmp_path)
+
+    async def go():
+        await started(t)
+        a = await ss.add(t, "fi1", emoji="🐱")
+        b = await ss.add(t, "fi2", emoji="🐱")
+        old = t.store.sticker(a)["pack_file_id"]
+        for st in t.fake.sets[PACK]["stickers"]:             # an edit changed the file_id on Telegram's side
+            if st.file_id == old:
+                st.file_id = old + "e"
+        t.fake.answer_inline_query = _rejecting(t, {old})
+        await ss.ask(t, "🐱")
+        assert set(suspects(t)) == {a, b}
+        await t.drain()
+        assert t.store.sticker(a)["pack_file_id"] == old + "e"     # refreshed through catalog.update
+        got = await ss.ask(t, "🐱")
+        assert {r.sticker_file_id for r in got.results} == {old + "e", t.store.sticker(b)["pack_file_id"]}
+        assert len(t.fake.inline_answers) == 1                      # and Telegram accepted it
+
+    run(go())
+
+
+def test_resync_with_a_stale_listing_never_hides_a_fresh_sticker(tmp_path):
+    t = ss.mk(tmp_path)
+
+    async def go():
+        await started(t)
+        a = await ss.add(t, "sl1", emoji="🐱")
+        t.fake.stale_get_set = True                          # listings freeze as they are now
+        fresh = await ss.add(t, "sl2", emoji="🐱")            # added AFTER the listing froze
+        t.fake.answer_inline_query = _rejecting(t, {"nothing"})
+        t.app.enqueue("search-resync", {"pack": PACK}, priority=0)
+        await t.drain()
+        assert t.store.sticker(fresh)["missing_since"] is None
+        assert ss.ids(await ss.ask(t, "🐱")) == [a]       # (no file id yet: the core fills it at the next import)
+        assert t.store.sticker(a)["missing_since"] is None
+
+    run(go())

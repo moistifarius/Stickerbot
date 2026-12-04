@@ -35,12 +35,14 @@ def parse_offset(raw: str | None) -> int | None:
 
 
 def allowed(app, user_id: int | None) -> bool:
-    """The ONE access check of this feature: member or higher. Fail closed: with no group bound only the
-    owner and ALLOWED_USERS are served (a lingering member row proves nothing)."""
-    role = app.role_of(user_id)
-    if role in ("owner", "trusted"):
+    """The ONE access check of this feature: owner, ALLOWED_USERS, or seen in the BOUND group. Decided from
+    primitives, not from role_of: TRUST_MEMBERS promotes a stale member row to `trusted`, and with no group
+    bound a lingering row proves nothing (fail closed)."""
+    if user_id is None:
+        return False
+    if user_id == app.cfg.owner_id or user_id in app.cfg.allowed_users:
         return True
-    return role == "member" and app.group_id() is not None
+    return app.group_id() is not None and app.members.is_member(user_id)
 
 
 async def answer(bot, q: InlineQuery, results: list, *, cache: int = 0, next_offset: str = "",

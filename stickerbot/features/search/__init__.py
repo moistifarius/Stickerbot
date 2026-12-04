@@ -50,6 +50,7 @@ def read_settings(cfg) -> Settings:
 
 def setup(app) -> None:
     app.ensure(ix.DDL)
+    app.kv("search")            # claims the `search:` key prefix (search:rebuilt)
     s = read_settings(app.cfg)
     holder: dict = {"ew": None, "inline_on": None}
 
@@ -157,16 +158,29 @@ def setup(app) -> None:
             await app.resolve("search-bad-page")
 
     async def resync(payload: dict) -> tuple[str, str]:
-        """Re-read one pack (in the worker, so it is serialised with adds): a copy Telegram no longer lists gets
-        `missing_since` and leaves the results; a refreshed file_id replaces the stale one. Then the stickers of a
-        FIRST rejection come back at once (a repeat proves the first look could not see the cause: the clock holds)."""
+        """Re-read ONE pack (in the worker, so it is serialised with adds) and reconcile only what search needs:
+        a changed file_id is refreshed (which fires `changed` and drops the suspicion), a copy the listing no longer
+        shows is marked missing, but only when it is older than the listing cache could explain (a stale listing
+        must not hide a sticker added a minute ago). A FIRST rejection is then released at once; a repeat proves
+        the first look could not see the cause, so the clock keeps holding it."""
         pack = payload["pack"]
         sset = await app.hoover.get_set(pack)
         if sset is None:
             return "ok", "pack not found"
-        app.catalog.import_packs({pack: sset})
+        listed = {st.file_unique_id: st.file_id for st in sset.stickers}
+        now = app.clock.now()
+        grace = s.suspect_seconds
+        for row in app.store.db.execute(
+                "SELECT id, pack_uid, pack_file_id, missing_since, added_at FROM stickers "
+                "WHERE pack_name=? AND status='active' AND pack_uid<>''", (pack,)).fetchall():
+            fid = listed.get(row["pack_uid"])
+            if fid is not None:
+                if fid != row["pack_file_id"] or row["missing_since"] is not None:
+                    app.catalog.update(row["id"], pack_file_id=fid, missing_since=None)
+            elif row["missing_since"] is None and now - (row["added_at"] or 0) > grace:
+                app.catalog.update(row["id"], missing_since=now)
         app.store.db.execute("UPDATE search_suspect SET until = ? WHERE pack = ? AND strikes = 1 AND until > ?",
-                             (app.clock.now(), pack, app.clock.now()))
+                             (now, pack, now))
         return "ok", "re-read"
 
     app.op("search-resync", resync, priority=0)
