@@ -196,6 +196,7 @@ def test_retry_after_is_logged_and_waited_out(tmp_path, caplog):
         run(go())
     assert any("retry_after=7" in r.getMessage() for r in caplog.records)
     assert sticker_count(t) == 2
+    assert calls(t, "get_sticker_set")                               # looked at the pack before resending
 
 
 def test_edits_are_idempotent_and_simply_retried_on_network_errors(tmp_path):

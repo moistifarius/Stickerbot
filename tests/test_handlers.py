@@ -201,3 +201,27 @@ def test_rebuild_delete_refused_until_copy_complete_and_cancel_unfreezes(tmp_pat
     assert not [c for c in t.fake.calls if c[0] == "delete_set"]
     assert not t.store.frozen_names() and t.store.queue_size() == 0
     assert any("Nothing to delete yet" in x or "not all" in x.lower() for x in t.bot.texts())
+
+
+def test_rebuild_skips_a_sticker_removed_after_the_plan(tmp_path):
+    t = H(tmp_path)
+    t.cfg.pack_limit = 2
+    t.fake.limit = 2
+
+    async def go():
+        await t.h.start()
+        for u in ("a", "b", "c", "d"):
+            await t.send(t.msg(user=RANDO, **t.sticker(u)))
+        await t.drain()
+        await _owner_dm(t, "/rebuild start")
+        before = len([c for c in t.fake.calls if c[0] in ("add", "create")])
+        row = t.store.sticker_for_uid("c")
+        assert row is not None and t.store.queue_size() > 0
+        await t.h.remove_row(row["id"])                       # removed after the plan, before its copy ran
+        await t.drain()
+        return row["id"], before
+
+    rid, before = run(go())
+    assert t.store.sticker(rid)["status"] == "removed"
+    copies = len([c for c in t.fake.calls if c[0] in ("add", "create")]) - before
+    assert copies == 3                                   # a, b, d only; c was skipped

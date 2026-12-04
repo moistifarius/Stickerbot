@@ -97,6 +97,7 @@ def test_flood_control_is_waited_out_not_dropped(tmp_path):
     run(go())
     assert e.pack_sizes() == {"stickies_1_by_hooverbot": 2}
     assert 7.5 in e.slept and 3.5 in e.slept
+    assert [c for c in e.bot.calls if c[0] == "get_sticker_set"]     # looked at the pack before each resend
     assert [r[2] for r in e.bot.reactions] == ["👍", "👍"]
 
 

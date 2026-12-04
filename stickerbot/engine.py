@@ -218,6 +218,8 @@ class Hoover:
                 if flood_tries > 30:
                     raise Transient(f"flood control persisted on {what}") from e
                 await self.sleep(wait)
+                if not retry_net:   # a 429 may still have been applied (research 09 B2): the caller looks first
+                    raise Ambiguous(f"{what}: flood control, waited {wait:.0f}s") from e
             except (TelegramNetworkError, TelegramServerError, asyncio.TimeoutError) as e:
                 if not retry_net:
                     raise Ambiguous(f"{what}: {e}") from e
@@ -766,6 +768,10 @@ class Hoover:
         uid = job["uid"]
         if self.store.rb_is_done(uid):
             return DUP, "already copied"
+        row = self.store.sticker_for_uid(uid)
+        if row is not None and row["status"] == "removed":   # removed after the plan was made: never copy it
+            self.store.rb_mark_done(uid, "")
+            return SKIPPED, "removed during rebuild"
         ctx = self._ctx(job)
         ctx.emoji_list = telegram_emoji_list(job.get("emoji") or self.cfg.default_emoji,
                                              default=self.cfg.default_emoji)
