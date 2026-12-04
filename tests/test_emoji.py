@@ -384,7 +384,7 @@ def test_removed_while_queued_adds_nothing_and_clears_the_eyes(tmp_path):
     cmd = run(go())
     assert not t.fake.sets.get(PACK1) and not texts(t, FRIEND)
     cleared = [m for n, m in t.bot.sent if n == "SetMessageReaction" and m.message_id == cmd["message_id"] and not m.reaction]
-    assert reacts(t, cmd["message_id"]) == ["👀"] and len(cleared) == 1       # the 👀 was cleared (empty reaction list)
+    assert reacts(t, cmd["message_id"]) == ["👀", None] and len(cleared) == 1       # the 👀 was cleared (empty reaction list, recorded as None)
 
 
 def test_removed_during_the_add_unlinks_the_orphan_instead_of_recording_it(tmp_path):
