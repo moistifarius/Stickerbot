@@ -144,6 +144,7 @@ class Hoover:
         self.ops: dict[str, tuple[OpHandler, int]] = {}
         self.register_op("backfill", self._op_backfill, BULK)
         self._bulk_after = 0.0
+        self._unsure_packs: set[str] = set()   # packs whose last post-add listing could not identify our sticker
         # injection points the App replaces (silent sends, validated reactions, noise rule)
         self.guards: list[Callable[[dict, Any], Awaitable[str | None]]] = []
         self.react_fn: Callable[..., Awaitable] | None = None
@@ -217,13 +218,20 @@ class Hoover:
         self.store.put("legacy_imported", True)
         log.info("Imported legacy state: %d seen ids, packs %s", len(raw.get("seen", [])), legacy_packs)
 
+    def _is_own(self, name: str) -> bool:
+        return bool(self.bot_username) and name.lower().endswith(f"_by_{self.bot_username.lower()}")
+
     async def _get_set(self, name: str):
         try:
-            return await self.tg(lambda: self.bot.get_sticker_set(name=name), f"get_sticker_set {name}")
+            sset = await self.tg(lambda: self.bot.get_sticker_set(name=name), f"get_sticker_set {name}")
         except TelegramBadRequest as e:
             if is_missing_set_error(e.message):
                 return None
             raise
+        if sset is not None and self._is_own(name):   # what we last saw: the "before" of the next ambiguous send
+            self.store.put(f"listing:{name}", [s.file_unique_id for s in sset.stickers])
+        return sset
+
 
     def _index_of(self, name: str) -> int | None:
         m = re.search(r"_(\d+)_by_", name)
@@ -342,19 +350,41 @@ class Hoover:
         return {r[0] for r in self.store.db.execute(
             "SELECT pack_uid FROM stickers WHERE pack_name=? AND pack_uid<>''", (pack,))}
 
-    async def _trace_of_add(self, name: str, stored_count: int) -> bool:
-        """After an ambiguous add: is there evidence the sticker landed (more stickers, or an unknown id)?"""
-        sset = await self._get_set(name)  # may raise Transient: then the job retries, nothing is resent
+    # -- the one in-flight mutation (survives job retries and restarts) ---------------------------
+    # Written BEFORE an add/create is first sent, cleared only on a definite result. A retry of the
+    # same job finds it and looks at the pack before sending anything again.
+    def _mark_inflight(self, op: str, uid: str | None, pack: str, before: set[str] | None = None) -> None:
+        if uid:
+            self.store.put("inflight", {"op": op, "uid": uid, "pack": pack, "before": sorted(before or ())})
+
+    def _inflight(self, op: str, uid: str | None) -> dict | None:
+        m = self.store.get("inflight") if uid else None
+        return m if m and m.get("op") == op and m.get("uid") == uid else None
+
+    def _clear_inflight(self) -> None:
+        self.store.delete("inflight")
+
+    async def _applied_since(self, name: str, before: set[str]) -> bool:
+        """Is there a sticker in the pack that was not there before the send (by file_unique_id)?
+        Raises Transient when the pack cannot be read: nothing is resent until it can."""
+        sset = await self._get_set(name)
         if sset is None:
             return False
-        known = await self._known_uids(name)
-        extra = [s for s in sset.stickers if s.file_unique_id not in known]
-        applied = len(sset.stickers) > stored_count or bool(extra)
-        log.warning("Ambiguous add to %s: pack has %d (we knew %d), %d unknown ids -> %s",
-                    name, len(sset.stickers), stored_count, len(extra), "applied" if applied else "no trace")
-        return applied
+        extra = [s for s in sset.stickers if s.file_unique_id not in before]
+        log.warning("Looked at %s: %d stickers, %d not known before the send -> %s",
+                    name, len(sset.stickers), len(extra), "applied" if extra else "no trace")
+        return bool(extra)
 
-    async def _create_pack(self, inp: InputSticker) -> str:
+    async def _create_pack(self, inp: InputSticker, uid: str | None = None) -> str:
+        m = self._inflight("create", uid)
+        if m:   # an earlier attempt of this job may have created it: look first
+            mine = await self._get_set(m["pack"])
+            self._clear_inflight()
+            if mine is not None and mine.stickers:
+                self.store.upsert_pack(m["pack"], self._index_of(m["pack"]) or self.store.next_pack_index(),
+                                       mine.title, len(mine.stickers), len(mine.stickers) >= self.cfg.pack_limit)
+                log.info("Created pack %s (found after an interrupted attempt)", m["pack"])
+                return m["pack"]
         idx = self.store.next_pack_index()
         for _ in range(200):
             name = pack_name(self.cfg.pack_basename, idx, self.bot_username)
@@ -373,6 +403,7 @@ class Hoover:
                 continue
             title = self.cfg.title_for(idx)
             ambiguous = taken = False
+            self._mark_inflight("create", uid, name)
             for send in range(4):
                 try:
                     await self.tg(lambda: self.bot.create_new_sticker_set(
@@ -384,11 +415,13 @@ class Hoover:
                     log.warning("%s; looking before resending", e)
                     mine = await self._get_set(name)
                     if mine is not None and mine.stickers:  # the name is unique: it exists, so we made it
+                        self._clear_inflight()
                         self.store.upsert_pack(name, idx, mine.title, len(mine.stickers), False)
                         log.info("Created pack %s (confirmed by re-read)", name)
                         return name
                     await self.sleep(2 ** (send + 1))
                 except (TelegramBadRequest, TelegramForbiddenError) as e:
+                    self._clear_inflight()   # a definite refusal: nothing was created
                     if errors.is_owner_unreachable(e.message):
                         raise OwnerUnreachable("the owner must open a DM with the bot and press Start first") from e
                     if isinstance(e, TelegramBadRequest) and errors.is_name_taken(e.message):
@@ -407,22 +440,34 @@ class Hoover:
             if taken:
                 idx += 1
                 continue
+            self._clear_inflight()
             self.store.upsert_pack(name, idx, title, 1, False)
             log.info("Created pack %s", name)
             return name
         raise Permanent("no free pack name")
 
-    async def place(self, inp: InputSticker) -> Placed:
+    async def place(self, inp: InputSticker, uid: str | None = None) -> Placed:
         """Add to the current pack, or create a new one with this sticker."""
         for _ in range(5):
             row = self.store.current_pack(self.cfg.pack_limit)
             if row is None:
                 try:
-                    name = await self._create_pack(inp)
+                    name = await self._create_pack(inp, uid)
                 except _Adopted:
                     continue
                 return Placed(name, True, 1)
             name = row["name"]
+            if name in self._unsure_packs:   # our last add there could not be identified: take a fresh look first
+                await self._get_set(name)
+                self._unsure_packs.discard(name)
+            before = set(self.store.get(f"listing:{name}", [])) | await self._known_uids(name)
+            m = self._inflight("add", uid)
+            if m and m["pack"] == name:   # an earlier attempt of this job may have been applied: look first
+                applied = await self._applied_since(name, set(m["before"]))
+                self._clear_inflight()
+                if applied:
+                    return Placed(name, False, row["count"] + 1)
+            self._mark_inflight("add", uid, name, before)
             try:
                 for send in range(4):
                     try:
@@ -432,12 +477,13 @@ class Hoover:
                         break
                     except Ambiguous as e:
                         log.warning("%s; looking before resending", e)
-                        if await self._trace_of_add(name, row["count"]):
+                        if await self._applied_since(name, before):
                             break
                         await self.sleep(2 ** (send + 1))
                 else:
                     raise Transient(f"add to {name} kept failing")
             except (TelegramBadRequest, TelegramForbiddenError) as e:
+                self._clear_inflight()   # a definite refusal: nothing was added
                 if errors.is_owner_unreachable(e.message):
                     raise OwnerUnreachable("the owner must open a DM with the bot and press Start first") from e
                 if isinstance(e, TelegramBadRequest):
@@ -450,6 +496,7 @@ class Hoover:
                         self.store.drop_pack(name)
                         continue
                 raise
+            self._clear_inflight()
             return Placed(name, False, row["count"] + 1)
         raise Permanent("could not find a pack with room")
 
@@ -462,15 +509,19 @@ class Hoover:
         except Exception as e:  # noqa: BLE001
             log.warning("Could not refresh %s after add: %s", placed.pack, redact(str(e)))
             self.store.set_pack_count(placed.pack, placed.count, self.cfg.pack_limit)
+            self._unsure_packs.add(placed.pack)
             return "", ""
         if sset is None or not sset.stickers:
+            self._unsure_packs.add(placed.pack)
             return "", ""
         self.store.set_pack_count(placed.pack, len(sset.stickers), self.cfg.pack_limit)
         last = sset.stickers[-1]
         # if the listing lags, the last entry is an older sticker we already recorded
         if self.store.sticker_by_pack_uid(last.file_unique_id) or len(sset.stickers) < placed.count:
             log.warning("Pack %s listing looks stale; not recording file id for undo", placed.pack)
+            self._unsure_packs.add(placed.pack)
             return "", ""
+        self._unsure_packs.discard(placed.pack)
         return last.file_id, last.file_unique_id
 
     # --------------------------------------------------------------- process
@@ -567,7 +618,7 @@ class Hoover:
                     if v:
                         return v
                     revive = revive or again
-                placed = await self.place(inp)
+                placed = await self.place(inp, uid)
             except media.ConversionError as e:
                 raise Permanent(f"conversion failed: {e}") from e
             except TelegramBadRequest as e:
@@ -641,7 +692,7 @@ class Hoover:
         for _ in range(4):
             try:
                 inp, _ = await self._prepare(ctx, upload)
-                placed = await self.place(inp)
+                placed = await self.place(inp, uid)
             except media.ConversionError as e:
                 raise Permanent(f"conversion failed: {e}") from e
             except TelegramBadRequest as e:

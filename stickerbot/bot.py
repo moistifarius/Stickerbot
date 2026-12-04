@@ -224,7 +224,7 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
     @app.command("undo", "Remove the last added sticker (it will not be hoovered again)", "owner")
     async def undo_cmd(msg: Message) -> None:
         row = store.last_sticker()
-        if not row:
+        if not row or not (row["pack_file_id"] or row["pack_uid"]):   # no way to find it on Telegram
             await app.respond(msg, "Nothing to undo.")
             return
         try:

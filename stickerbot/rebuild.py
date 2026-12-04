@@ -61,6 +61,9 @@ class Rebuilder:
             for pos, s in enumerate(sset.stickers):
                 if s.file_unique_id in seen:
                     continue
+                gone = self.store.sticker_for_uid(s.file_unique_id)
+                if gone is not None and gone["status"] == "removed":
+                    continue   # removed, Telegram delete still deferred: never copy it into a new pack
                 seen.add(s.file_unique_id)
                 items.append({"uid": s.file_unique_id, "file_id": s.file_id, "format": _fmt(s),
                               "emoji": s.emoji, "src": name, "pos": pos})
@@ -203,6 +206,7 @@ class Rebuilder:
                 failed.append(name)
         for name in deleted:
             self.store.drop_pack(name)
+            self.store.db.execute("DELETE FROM pending_deletes WHERE pack_name=?", (name,))
         st["state"] = "deleted" if not failed else "copied"
         st["old"] = failed
         self._set(st)
