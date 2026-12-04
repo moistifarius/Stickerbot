@@ -39,7 +39,7 @@ pairs).
 Every sticker is signed when its file is archived (`archived` hook), so two look-alikes queued back to back cannot
 both pass (the worker is sequential). Rows archived before the feature existed (including the imported ones, once
 their file is downloaded) are signed by bulk jobs, one per second, `LOOKALIKE_BACKFILL` per ten minutes. A file
-that cannot be read is marked unreadable once and not retried. Storage is about 4.7 KB per static sticker (three
+that cannot be read is marked unreadable once and not retried. Storage is about 4.7 KB per static sticker (three A row whose archive file is missing on disk is retried at most once a day, so it never blocks the rows behind it.
 times that per video), in the `lookalike_*` tables.
 
 ## Known blind spots
