@@ -803,3 +803,26 @@ def test_startup_removes_work_dirs_of_jobs_that_no_longer_exist(tmp_path):
 
     run(go())
     assert not (tmp_path / "work" / "export-999").exists()
+
+
+@pytest.mark.parametrize("text", ["Bad Request: chat not found", "Bad Request: user not found",
+                                  "Bad Request: bot can't initiate conversation with a user"])
+def test_closed_dm_shown_as_a_400_is_treated_like_a_403(tmp_path, text):
+    t = mk(tmp_path)
+
+    async def go():
+        await start(t, 2)
+        t.fake.dm_closed.add(FRIEND)                                   # the explanation cannot reach the DM either
+        t.bot.faults = [("before", TelegramBadRequest(se.M, text))]
+        m = await export(t, FRIEND, "/export")
+        await t.drain(advance=True)
+        assert reacts_on(t, m) == ["👀", "👎"]
+
+    run(go())
+    assert len(t.bot.attempts) == 1 and not t.bot.docs and not export_jobs(t)
+    assert len([v for k, v in t.fake.live_messages(GROUP) if "press Start" in v["text"]]) == 1
+
+
+def test_the_feature_is_found_by_the_loader():
+    from stickerbot.features import discover
+    assert "export" in discover()

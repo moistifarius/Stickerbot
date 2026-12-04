@@ -11,3 +11,8 @@ Facts only a run against live Telegram can prove. Each has a safe fallback for b
 | export-5 | `/export` in the group by a trusted user who never pressed Start: the error text; the group note names the bot and is gone after 60 s. Same with the owner after blocking the bot | any 403, and a 400 containing "chat not found" / "user not found", ends the job as `dm-closed` with the note | an unrecognised 400 ends the job with "Telegram refused the file, so the export stopped." (the log has the text; add it to `export/__init__.py`) |
 | export-6 | Post a sticker in the group while a large part uploads: seconds until its 👍 | the worker-hold note in `docs/features/export.md` holds | lower `EXPORT_PART_MB` |
 | export-7 | Does `request_timeout` on `sendDocument` cover the whole multipart upload (aiogram's default session timeout is 60 s total)? | uploads up to `EXPORT_SEND_TIMEOUT` complete | a part that needs longer than the timeout is "no answer", then halved |
+
+Note on export-4: `sendDocument` goes straight through the bot (not through `Hoover.tg`), so a 429 only defers the export
+job. If Telegram's upload limit turns out to be bot-wide, sticker uploads take their own 429 and wait it out; nothing
+breaks. Keep `EXPORT_SEND_TIMEOUT` below about 570 s: a longer upload would outlast `HEARTBEAT_STUCK` (600 s) and turn
+the Docker health check red.

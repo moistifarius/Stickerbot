@@ -54,6 +54,9 @@ class ExportBot(RecBot):
         if self.hang:
             import asyncio
             await asyncio.sleep(3600)
+        when, exc = self.faults.pop(0) if self.faults else (None, None)
+        if when == "before":
+            raise exc
         if method.chat_id in self.fake.dm_closed:
             raise TelegramForbiddenError(M, "Forbidden: bot can't initiate conversation with a user")
         if self.limit and len(data) > self.limit[0]:
@@ -64,9 +67,6 @@ class ExportBot(RecBot):
                 raise TelegramBadRequest(M, "Bad Request: file is too big")
             if mode == "413html":
                 raise ClientDecodeError("bad json", ValueError("x"), "<html>413</html>")
-        when, exc = self.faults.pop(0) if self.faults else (None, None)
-        if when == "before":
-            raise exc
         self.docs.append(rec)
         if when == "after":
             raise exc
