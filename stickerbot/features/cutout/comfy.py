@@ -94,8 +94,13 @@ class Comfy:
             async with self.http().request(method, self.base + path, allow_redirects=False,
                                            timeout=aiohttp.ClientTimeout(total=TIMEOUTS[kind]), **kw) as r:
                 limit = MAX_RESULT_BYTES if kind == "view" else MAX_JSON_BYTES
-                body = await r.content.read(limit + 1)
-                return r.status, (body if len(body) <= limit else b"")
+                parts, total = [], 0
+                async for chunk in r.content.iter_chunked(65536):    # read() alone returns only what has arrived so far
+                    total += len(chunk)
+                    if total > limit:
+                        return r.status, b""
+                    parts.append(chunk)
+                return r.status, b"".join(parts)
         except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as e:
             raise Uncut("down", type(e).__name__) from e
 

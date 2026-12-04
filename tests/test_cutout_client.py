@@ -111,3 +111,15 @@ def test_model_probe():
 
 async def _false(c):
     assert await c.model_listed() is False
+
+
+
+def test_result_sent_in_pieces_is_read_completely():
+    """Regression: the first live run lost the tail of every picture larger than a test image,
+    because only the bytes that had arrived so far were read."""
+    async def go(fake, c):
+        t = Ticket.new(random.Random(3))
+        out = await c.cut(png(), t, budget=10, opened=lambda: None)
+        assert out == fake.files[t.files[-1]] and out.startswith(b"\x89PNG")
+        Image.open(io.BytesIO(out)).load()          # a truncated PNG fails here
+    run(with_server("chunked", go))

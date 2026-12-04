@@ -1,6 +1,7 @@
 """A fake ComfyUI (aiohttp, in the running loop) for the cutout tests. The real one is never contacted."""
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import uuid
@@ -131,4 +132,14 @@ class FakeComfy:
         name = req.query["filename"]
         if self.mode == "http500":
             return web.Response(status=500)
+        if self.mode == "chunked" and name in self.files:      # a real server sends a big body in pieces
+            resp = web.StreamResponse()
+            await resp.prepare(req)
+            data = self.files[name]
+            step = max(1, len(data) // 8)
+            for i in range(0, len(data), step):
+                await resp.write(data[i:i + step])
+                await asyncio.sleep(0.02)
+            await resp.write_eof()
+            return resp
         return web.Response(body=self.files[name]) if name in self.files else web.Response(status=404)
