@@ -1,0 +1,15 @@
+"""User-facing texts of /cover (HTML parse mode; `{title}` is html-escaped by the caller)."""
+
+USAGE = ("Reply to a sticker from one of my packs with /cover to make it the cover of its pack. "
+         "/cover reset (as a reply, or with a pack number) brings back the first sticker as cover.")
+NOT_OURS = "That sticker is not in one of my packs."
+NO_PACK = "There is no pack {n}."
+ANIMATED = "An animated sticker cannot be a cover. Pick a static or a video sticker."
+FROZEN = "That pack is being rebuilt. Try again when the rebuild is done."
+UNAVAILABLE = "That pack cannot be changed right now."
+BUSY = "A cover change for that pack is already waiting."
+DONE_SET = "Cover of {title} changed. Telegram apps can take up to an hour to show it."
+DONE_RESET = "Cover of {title} is its first sticker again. Telegram apps can take up to an hour to show it."
+REFUSED = "Telegram refused that cover ({kind}). The pack keeps the cover it had."
+GONE = "That sticker or pack is no longer there."
+UNREADABLE = "I could not make a cover from that sticker."
