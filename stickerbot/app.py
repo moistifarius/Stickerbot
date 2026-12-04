@@ -57,7 +57,7 @@ REACTION_EMOJI = frozenset(
     "🤓 👻 👨‍💻 👀 🎃 🙈 😇 😨 🤝 ✍ 🤗 🫡 🎅 🎄 ☃ 💅 🤪 🗿 🆒 💘 🙉 🦄 😘 💊 🙊 😎 👾 🤷‍♂ 🤷 🤷‍♀ 😡".split()
 )
 _VS16 = "️"
-_REACTIONS_NORM = {e.replace(_VS16, "") for e in REACTION_EMOJI}
+_REACTIONS_NORM = {e.replace(_VS16, ""): e for e in REACTION_EMOJI}   # normalised -> the exact string Telegram lists
 
 AUTODELETE_SECONDS = 60
 ALERT_INTERVAL = 3600.0
@@ -375,12 +375,13 @@ class App:
 
     async def react(self, chat: int, msg_id: int, emoji: str) -> bool:
         """Set a reaction. Emoji outside Telegram's 73 allowed ones are refused here (returns False)."""
-        if emoji.replace(_VS16, "") not in _REACTIONS_NORM:
+        canonical = _REACTIONS_NORM.get(emoji.replace(_VS16, ""))
+        if canonical is None:
             log.warning("refusing reaction %r: not one of Telegram's allowed emoji", emoji)
             return False
         try:
             await self.hoover.tg(lambda: self.bot.set_message_reaction(
-                chat_id=chat, message_id=msg_id, reaction=[ReactionTypeEmoji(emoji=emoji)]), "react")
+                chat_id=chat, message_id=msg_id, reaction=[ReactionTypeEmoji(emoji=canonical)]), "react")
             return True
         except Exception as e:  # noqa: BLE001 - message deleted, reactions off ...
             log.debug("Reaction failed: %s", redact(str(e)))

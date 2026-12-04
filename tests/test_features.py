@@ -357,7 +357,7 @@ def test_react_validates_against_telegrams_allowed_emoji(tmp_path):
         assert await t.app.react(-100, 4, "🙈") is True
 
     run(go())
-    assert [r[2] for r in t.fake.reactions] == ["👍", "❤️", "🙈"]
+    assert [r[2] for r in t.fake.reactions] == ["👍", "\u2764", "🙈"]   # sent in the form the Bot API lists (no U+FE0F)
 
 
 def test_alert_goes_to_the_owner_rate_limited_and_to_extra_sinks(tmp_path):

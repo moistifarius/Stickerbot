@@ -62,6 +62,8 @@ def setup(app) -> None:
         cur = app.store.sticker(row["id"])
         if cur is None or cur["status"] != "active":
             return
+        if not (cur["pack_uid"] or cur["pack_file_id"]):
+            return   # the post-add listing could not identify it: a tap could only record a removal that deletes nothing
         # /steal: the button's reaction goes on the command message (job["reply_to"]), not the old source message
         message_id = ctx.job.get("reply_to") or ctx.message_id
         if offers.create(row["id"], chat, message_id, of.first_emoji(cur["emoji"])) is None:
