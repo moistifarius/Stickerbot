@@ -192,7 +192,7 @@ attribute (sync or async), which `app.resolve` calls so e.g. an ntfy notificatio
 `app.alert_sinks.append(fn)` inside `setup` (rolled back on failure).
 
 **Progress.** `hoover.progress()` returns `{last_done_at, running_op, running_since, oldest_due_age, queued, bulk}`
-(`oldest_due_age`: how long the oldest due INTERACTIVE job has waited). The heartbeat file is written every 20 s only while no single
+(`oldest_due_age`: how long the oldest due INTERACTIVE job has waited). `hoover.flood_until()` is the time a Telegram flood wait ends, or None. The heartbeat file is written every 20 s only while no single
 job has been running longer than `HEARTBEAT_STUCK` seconds (env, default 600; time spent waiting out a flood control does not count),
 so a hung ffmpeg or ComfyUI call turns the Docker health check red. `app.poll_ok_at` is the time of the last successful `getUpdates`
 (`app.watch_polling(bot)` installs the session middleware; `bot.main` does it).

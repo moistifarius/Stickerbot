@@ -901,6 +901,10 @@ class Hoover:
                 "oldest_due_age": (now - r["m"]) if r["m"] is not None else None,
                 "queued": self.store.queue_size(), "bulk": self.store.bulk_size()}
 
+    def flood_until(self) -> float | None:
+        """Time until which Telegram asked us to wait (flood control), or None when no wait is in force."""
+        return self._flood_until if self._flood_until > self.now() else None
+
     def alert_soon(self, title: str, body: str, key: str | None = None) -> None:
         """Raise an alert from synchronous code (fire and forget on the running loop)."""
         try:
