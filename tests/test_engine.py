@@ -242,16 +242,15 @@ def test_undo_removes_and_unsees(tmp_path):
     assert not e.store.is_seen("su2")
 
 
-def test_troll_only_when_enabled(tmp_path):
-    e = Env(tmp_path, luke_id=7)
+def test_engine_alone_never_trolls_even_with_luke_id_set(tmp_path):
+    e = Env(tmp_path, luke_id=7)   # trolls moved out of the engine: the ignore feature owns the (capped) source
 
     async def go():
         await e.start()
-        await e.feed(e.sticker(1, troll=True), e.sticker(2))
+        await e.feed(*[e.sticker(n, troll=True) for n in range(1, 11)])
 
     run(go())
-    trolls = [m for m in e.bot.messages if "Luke" in m[1]]
-    assert len(trolls) == 1
+    assert [m for m in e.bot.messages if "Luke" in m[1] or "luke" in m[1]] == []
 
 
 def test_pack_name_keeps_suffix():

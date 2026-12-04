@@ -13,7 +13,9 @@ Conventions for the catalogue (`stickers` table), documented because ALTER canno
 """
 from __future__ import annotations
 
+import contextlib
 import json
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -79,6 +81,16 @@ ADD_COLUMNS = [
     ("jobs", "op", "TEXT NOT NULL DEFAULT 'add'"),
     ("jobs", "priority", "INTEGER NOT NULL DEFAULT 0"),
     ("jobs", "dedup", "TEXT"),
+    ("jobs", "state", "TEXT"),                 # per-job JSON state an op handler may keep across retries
+    ("jobs", "batch", "INTEGER"),
+    ("stickers", "removed_by", "TEXT"),
+    ("stickers", "removed_reason", "TEXT"),
+    ("stickers", "pending", "TEXT"),           # name of a queued request op (remove|restore|move|retag), else NULL
+]
+# Columns of tables that SCHEMA_V22 creates (applied after it)
+ADD_COLUMNS_LATE = [
+    ("pending_deletes", "pack_uid", "TEXT"),   # set: delete THIS sticker (an old copy after a move), not the row's own
+    ("pending_deletes", "file_id", "TEXT"),
 ]
 CATALOGUE_COLS = {c for t, c, _ in ADD_COLUMNS if t == "stickers"} | {
     "source_uid", "pack_name", "pack_file_id", "pack_uid", "added_at"}
@@ -111,7 +123,26 @@ CREATE TABLE IF NOT EXISTS autodelete (
 );
 CREATE TABLE IF NOT EXISTS burned_names (name TEXT PRIMARY KEY, idx INTEGER);
 CREATE TABLE IF NOT EXISTS pending_deletes (
-    sticker_id INTEGER PRIMARY KEY, pack_name TEXT NOT NULL
+    sticker_id INTEGER PRIMARY KEY, pack_name TEXT NOT NULL, pack_uid TEXT, file_id TEXT
+);
+-- packs of a feature-registered kind (bestof, emoji ...): NOT the main `packs` stream
+CREATE TABLE IF NOT EXISTS kind_packs (
+    kind TEXT NOT NULL, name TEXT PRIMARY KEY, idx INTEGER NOT NULL, title TEXT NOT NULL DEFAULT '',
+    count INTEGER NOT NULL DEFAULT 0, full INTEGER NOT NULL DEFAULT 0, missing_since REAL
+);
+-- secondary copies of a catalogue sticker in a kind pack
+CREATE TABLE IF NOT EXISTS copies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, sticker_id INTEGER NOT NULL, kind TEXT NOT NULL,
+    pack_name TEXT NOT NULL, file_id TEXT NOT NULL DEFAULT '', uid TEXT NOT NULL DEFAULT '',
+    pos INTEGER, added_at REAL NOT NULL, missing_since REAL
+);
+CREATE INDEX IF NOT EXISTS copies_sid ON copies(sticker_id);
+CREATE INDEX IF NOT EXISTS copies_pack ON copies(pack_name);
+-- request batches (core ops: remove | restore | move | retag)
+CREATE TABLE IF NOT EXISTS batches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, op TEXT NOT NULL, "by" TEXT, total INTEGER NOT NULL,
+    created REAL NOT NULL, finished REAL, ok INTEGER NOT NULL DEFAULT 0, dup INTEGER NOT NULL DEFAULT 0,
+    failed INTEGER NOT NULL DEFAULT 0, cancelled INTEGER NOT NULL DEFAULT 0, errors TEXT NOT NULL DEFAULT '[]'
 );
 CREATE TABLE IF NOT EXISTS set_titles (name TEXT PRIMARY KEY, title TEXT, fetched REAL NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS jobs_dedup ON jobs(dedup) WHERE dedup IS NOT NULL;
@@ -132,6 +163,8 @@ class Store:
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.clock = clock or Clock()
+        self.object_owners: dict[str, str] = {}
+        self.kv_owners = {}
         self.db = sqlite3.connect(str(path), isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -145,11 +178,9 @@ class Store:
     def migrate(self) -> None:
         """Bring any older database (v2.1 shape included) up to date. Additive and idempotent."""
         self.db.executescript(SCHEMA)
-        for table, col, ddl in ADD_COLUMNS:
-            have = {r["name"] for r in self.db.execute(f"PRAGMA table_info({table})")}
-            if col not in have:
-                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+        self._add_columns(ADD_COLUMNS)
         self.db.executescript(SCHEMA_V22)
+        self._add_columns(ADD_COLUMNS_LATE)
         # fix-ups, safe to repeat
         self.db.execute("UPDATE stickers SET ord=id WHERE ord IS NULL")
         self.db.execute("INSERT OR IGNORE INTO sticker_uids(uid, sticker_id, kind) "
@@ -158,9 +189,47 @@ class Store:
                         "SELECT pack_uid, id, 'pack' FROM stickers WHERE pack_uid<>''")
         self.db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
-    def ensure(self, ddl: str, owner: str = "") -> None:
-        """Feature tables: idempotent DDL (CREATE ... IF NOT EXISTS), names prefixed with the unit."""
+    def _add_columns(self, cols) -> None:
+        for table, col, ddl in cols:
+            have = {r["name"] for r in self.db.execute(f"PRAGMA table_info({table})")}
+            if col not in have:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+    @contextlib.contextmanager
+    def tx(self):
+        """One transaction (the connection autocommits otherwise). Nested use joins the outer one."""
+        if self.db.in_transaction:
+            yield
+            return
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        self.db.execute("COMMIT")
+
+    def ensure(self, ddl: str, owner: str = "", extra: Iterable[str] = ()) -> None:
+        """Feature tables: idempotent DDL (CREATE ... IF NOT EXISTS). With an `owner`, EVERY table, index,
+        view and trigger the DDL creates (or alters / drops) must be named `<owner>_...` or be listed in
+        `extra`; this is checked BEFORE anything runs, so a bad name changes nothing. An empty owner is the
+        legacy / core path and is not checked."""
+        if owner:
+            allowed = tuple(e.lower() for e in extra)
+            prefix = owner.lower() + "_"
+            for name in ddl_names(ddl):
+                low = name.lower()
+                if not (low.startswith(prefix) or low in allowed):
+                    raise ValueError(f"{owner}: DDL object {name!r} must be named {owner}_... "
+                                     f"(or be declared in ensure(extra=...))")
+                prev = self.object_owners.setdefault(low, owner)
+                if prev != owner:
+                    raise ValueError(f"DDL object {name!r} belongs to {prev!r}, not {owner!r}")
         self.db.executescript(ddl)
+
+    # Prefixes of keys the core keeps in `kv`; features get their own through `app.kv(prefix)`.
+    RESERVED_KV = frozenset({"listing", "batch", "inflight", "legacy", "legacy_packs", "legacy_imported",
+                             "group_id", "group_migrated", "rebuild", "backfill_failed", "core", "kind"})
 
     # -- kv -----------------------------------------------------------------
     def get(self, key: str, default: Any = None) -> Any:
@@ -239,6 +308,77 @@ class Store:
     def pack_names(self) -> set[str]:
         return {r["name"] for r in self.db.execute("SELECT name FROM packs")}
 
+    # -- packs of a registered kind (bestof, emoji ...): never part of the main stream -----------------
+    def upsert_kind_pack(self, kind: str, name: str, idx: int, title: str, count: int, full: bool) -> None:
+        self.db.execute(
+            "INSERT INTO kind_packs(kind,name,idx,title,count,full,missing_since) VALUES(?,?,?,?,?,?,NULL) "
+            "ON CONFLICT(name) DO UPDATE SET title=excluded.title, count=excluded.count, full=excluded.full, "
+            "missing_since=NULL", (kind, name, idx, title, count, int(full)))
+
+    def kind_pack(self, name: str) -> sqlite3.Row | None:
+        return self.db.execute("SELECT * FROM kind_packs WHERE name=?", (name,)).fetchone()
+
+    def kind_packs(self, kind: str | None = None) -> list[sqlite3.Row]:
+        if kind is None:
+            return self.db.execute("SELECT * FROM kind_packs ORDER BY kind, idx").fetchall()
+        return self.db.execute("SELECT * FROM kind_packs WHERE kind=? ORDER BY idx", (kind,)).fetchall()
+
+    def current_kind_pack(self, kind: str, cap: int) -> sqlite3.Row | None:
+        return self.db.execute(
+            "SELECT * FROM kind_packs WHERE kind=? AND full=0 AND count<? AND missing_since IS NULL "
+            "ORDER BY idx DESC LIMIT 1", (kind, cap)).fetchone()
+
+    def set_kind_count(self, name: str, count: int, cap: int) -> None:
+        self.db.execute("UPDATE kind_packs SET count=?, full=? WHERE name=?", (count, int(count >= cap), name))
+
+    def mark_kind_full(self, name: str) -> None:
+        self.db.execute("UPDATE kind_packs SET full=1 WHERE name=?", (name,))
+
+    def drop_kind_pack(self, name: str) -> None:
+        """Forget a kind pack; its name is burned (never reused). Its `copies` rows are marked missing."""
+        self.db.execute("INSERT OR IGNORE INTO burned_names(name, idx) VALUES(?,NULL)", (name,))
+        self.db.execute("DELETE FROM kind_packs WHERE name=?", (name,))
+        self.db.execute("UPDATE copies SET missing_since=? WHERE pack_name=? AND missing_since IS NULL",
+                        (self.now(), name))
+
+    def next_kind_index(self, infix: str, kind: str) -> int:
+        """High-water mark over live AND burned packs of this infix, so a name is never reused."""
+        pat = re.compile(rf"^{re.escape(infix)}_(\d+)_by_")
+        best = self.db.execute("SELECT COALESCE(MAX(idx),0) FROM kind_packs WHERE kind=?", (kind,)).fetchone()[0]
+        for r in self.db.execute("SELECT name FROM burned_names"):
+            m = pat.match(r["name"])
+            if m:
+                best = max(best, int(m.group(1)))
+        return best + 1
+
+    # -- in-flight look-first markers (one kv key per mutation: `inflight:<op>:<key>`) -------------------
+    def inflight_put(self, op: str, key: str, value: dict) -> None:
+        self.put(f"inflight:{op}:{key}", {**value, "at": self.now()})
+
+    def inflight_get(self, op: str, key: str) -> dict | None:
+        return self.get(f"inflight:{op}:{key}")
+
+    def inflight_clear(self, op: str, key: str) -> None:
+        self.delete(f"inflight:{op}:{key}")
+
+    def inflight_sweep(self, max_age: float = 7 * 86400) -> int:
+        """Drop markers older than `max_age`, and convert the pre-per-key single `inflight` slot."""
+        n = 0
+        legacy = self.get("inflight")
+        if legacy:
+            if legacy.get("op") and legacy.get("uid"):
+                self.inflight_put(legacy["op"], legacy["uid"], {k: v for k, v in legacy.items() if k not in ("op", "uid")})
+            self.delete("inflight")
+        for r in self.db.execute("SELECT key, value FROM kv WHERE key LIKE 'inflight:%'").fetchall():
+            try:
+                at = json.loads(r["value"]).get("at", 0)
+            except (ValueError, AttributeError):
+                at = 0
+            if self.now() - at > max_age:
+                self.delete(r["key"])
+                n += 1
+        return n
+
     # -- catalogue ------------------------------------------------------------
     def next_ord(self) -> int:
         return self.db.execute("SELECT COALESCE(MAX(ord),0)+1 FROM stickers").fetchone()[0]
@@ -302,15 +442,15 @@ class Store:
 
     # -- jobs ---------------------------------------------------------------
     def enqueue(self, payload: dict, priority: int = 0, dedup: str | None = None, op: str = "add",
-                not_before: float = 0) -> int:
+                not_before: float = 0, batch: int | None = None) -> int:
         """Queue a job. With `dedup`, an already-queued job with the same key is returned instead."""
         if dedup:
             row = self.db.execute("SELECT id FROM jobs WHERE dedup=?", (dedup,)).fetchone()
             if row:
                 return row["id"]
         cur = self.db.execute(
-            "INSERT INTO jobs(payload,created,op,priority,dedup,not_before) VALUES(?,?,?,?,?,?)",
-            (json.dumps(payload), self.now(), op, priority, dedup, not_before))
+            "INSERT INTO jobs(payload,created,op,priority,dedup,not_before,batch) VALUES(?,?,?,?,?,?,?)",
+            (json.dumps(payload), self.now(), op, priority, dedup, not_before, batch))
         return cur.lastrowid
 
     def next_job_row(self, now: float | None = None, bulk_ok: bool = True) -> sqlite3.Row | None:
@@ -324,10 +464,15 @@ class Store:
         row = self.next_job_row(now)
         return (row["id"], json.loads(row["payload"]), row["attempts"]) if row else None
 
-    def defer_job(self, job_id: int, delay: float, count_attempt: bool = True) -> None:
+    def defer_job(self, job_id: int, delay: float, count_attempt: bool = True, state: dict | None = None) -> None:
         self.db.execute(
             "UPDATE jobs SET attempts=attempts+?, not_before=? WHERE id=?",
             (int(count_attempt), self.now() + delay, job_id))
+        if state is not None:
+            self.set_job_state(job_id, state)
+
+    def set_job_state(self, job_id: int, state: dict) -> None:
+        self.db.execute("UPDATE jobs SET state=? WHERE id=?", (json.dumps(state), job_id))
 
     def finish_job(self, job_id: int) -> None:
         self.db.execute("DELETE FROM jobs WHERE id=?", (job_id,))
@@ -383,3 +528,17 @@ class Store:
 
     def clear_delete(self, chat_id: int, message_id: int) -> None:
         self.db.execute("DELETE FROM autodelete WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+
+
+_DDL_CREATE = re.compile(
+    r"\bCREATE\s+(?:UNIQUE\s+)?(?:VIRTUAL\s+)?(?:TEMP(?:ORARY)?\s+)?(?:TABLE|INDEX|VIEW|TRIGGER)\s+"
+    r"(?:IF\s+NOT\s+EXISTS\s+)?(?:\w+\.)?[\"`\[]?(\w+)", re.I)
+_DDL_ALTER = re.compile(
+    r"\b(?:ALTER\s+TABLE|DROP\s+(?:TABLE|INDEX|VIEW|TRIGGER)(?:\s+IF\s+EXISTS)?)\s+(?:\w+\.)?[\"`\[]?(\w+)", re.I)
+
+
+def ddl_names(ddl: str) -> list[str]:
+    """Names of the objects a DDL script creates, alters or drops (comments ignored)."""
+    text = re.sub(r"--[^\n]*", " ", ddl)
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+    return _DDL_CREATE.findall(text) + _DDL_ALTER.findall(text)

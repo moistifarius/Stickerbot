@@ -6,8 +6,14 @@ What a feature can do with it (see docs/ARCHITECTURE.md):
   command(name, desc, role)         decorator: registers the command, enforces the role BEFORE the handler
   every(seconds, fn, name)          exception-safe periodic task
   op(kind, handler, priority=0)     a job kind the worker can run: payload dict -> (outcome, detail)
-  enqueue(kind, payload, priority=None, dedup=None)
-  alert(title, body, key=None)      through the alert sinks (default: owner DM, rate limited)
+  enqueue(kind, payload, priority=None, dedup=None, delay=0)
+  request / batch_info / cancel_batch   core ops remove | restore | move | retag in batches (ops.py)
+  alert(title, body, key=None, priority="default") / resolve(key)   through the alert sinks
+  status(fn)                        a line (or lines) for /status
+  callbacks(prefix) / inline()      claimed callback_data prefix / the one inline-query router
+  kv(prefix) / ensure(ddl, extra)   namespaced key-value facade / DDL checked against the feature name
+  pack_kind(PackKind)               register a kind of secondary pack (bestof, emoji ...)
+  save_job(job)                     persist job["_state"] mid-run
   say / react / respond / explain   the noise rule: silent, reactions first, failures to DMs
   shutdown(fn)                      called when the bot stops
 """
@@ -15,12 +21,15 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import html
 import inspect
 import logging
+import random
+import re
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
-from aiogram import Bot, Dispatcher, Router
+from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError
 from aiogram.filters import CommandObject
 from aiogram.types import (
@@ -30,9 +39,10 @@ from aiogram.types import (
 
 from .clock import Clock
 from .config import Config
-from .engine import Hoover
+from .engine import Hoover, PackKind
 from .hooks import Hooks
 from .members import Members
+from .ops import Requests
 from .redact import redact
 from .store import Store
 
@@ -51,6 +61,9 @@ _REACTIONS_NORM = {e.replace(_VS16, "") for e in REACTION_EMOJI}
 
 AUTODELETE_SECONDS = 60
 ALERT_INTERVAL = 3600.0
+
+PREFIX_RE = re.compile(r"^[a-z]{1,4}$")                 # callback_data prefixes
+KV_RE = re.compile(r"^[a-z][a-z0-9_]{0,30}$")
 
 ALLOWED_UPDATES = ["message", "callback_query", "inline_query", "chosen_inline_result", "my_chat_member"]
 
@@ -86,8 +99,16 @@ class App:
         self._routers: list[tuple[int, int, str, Router]] = []
         self._every: list[tuple[str, float, Callable]] = []
         self._shutdown: list[Callable] = []
-        self.alert_sinks: list[Callable[[str, str, str | None], Awaitable[bool]]] = [self._owner_dm_sink]
+        # sink protocol: async (title, body, key, priority) -> bool; an old 3-argument sink still works.
+        # A sink may have an optional `resolve(key)` attribute, called by app.resolve.
+        self.alert_sinks: list[Callable[..., Awaitable[bool]]] = [self._owner_dm_sink]
         self._alert_last: dict[str, float] = {}
+        self._status: list[tuple[str, Callable]] = []
+        self._cb_prefixes: dict[str, str] = {}
+        self._inline_owner: str | None = None
+        self._kv_prefixes: dict[str, str] = {}
+        self.rng = random.Random()           # tests seed it (trolls, sampling)
+        self.poll_ok_at: float | None = None  # last successful getUpdates (see watch_polling)
         self._tasks: list[asyncio.Task] = []
         self.included = False
         hoover.app = self  # type: ignore[attr-defined]
@@ -95,6 +116,7 @@ class App:
         hoover.react_fn, hoover.say_fn = self.react, self.say
         hoover.explain_fn, hoover.alert_fn = self.explain_job, self.alert
         dp.update.outer_middleware(_Tracker(self))
+        self.requests = Requests(self)
 
     # ------------------------------------------------------------------ time
     def now(self) -> float:
@@ -186,7 +208,8 @@ class App:
         def deco(fn: Callable) -> Callable:
             key = name.lower().lstrip("/")
             if key in self.commands:
-                raise ValueError(f"command /{key} is already registered")
+                raise ValueError(f"command /{key} is registered by {self.commands[key].feature or 'core'} "
+                                 f"and again by {self.current_feature or 'core'}")
             takes = len([p for p in inspect.signature(fn).parameters.values()
                          if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]) >= 2
             self.commands[key] = CommandSpec(key, desc, role, fn, hidden, self.current_feature, takes)
@@ -218,12 +241,99 @@ class App:
             await self._safe(name, fn)
 
     def op(self, kind: str, handler: Callable, priority: int = 0) -> None:
-        self.hoover.register_op(kind, handler, priority)
+        """A job kind. The handler gets the payload dict plus `_id`, `_attempts`, `_state`; see Hoover.run_once.
+        Raises ValueError if another feature already owns the kind."""
+        self.hoover.register_op(kind, handler, priority, owner=self.current_feature)
 
-    def enqueue(self, kind: str, payload: dict, priority: int | None = None, dedup: str | None = None) -> int:
+    def enqueue(self, kind: str, payload: dict, priority: int | None = None, dedup: str | None = None,
+                delay: float = 0) -> int:
         if priority is None:
             priority = 0 if kind == "add" else self.hoover.ops.get(kind, (None, 0))[1]
-        return self.hoover.enqueue(payload, priority=priority, dedup=dedup, op=kind)
+        return self.hoover.enqueue(payload, priority=priority, dedup=dedup, op=kind,
+                                   not_before=self.now() + delay if delay else 0)
+
+    def request(self, op: str, ids: list[int], *, by: str, args: dict | None = None, priority: int = 5,
+                delay: float = 0) -> int:
+        """Queue `op` (remove | restore | move | retag) for catalogue stickers as one batch; returns the batch id.
+        One transaction. Raises ops.Unknown(ids) / ops.Busy(ids) (ValueErrors with `.ids`), or ValueError for bad
+        args (e.g. a move into a full pack). `delay` is a grace period: `cancel_batch` can stop it meanwhile."""
+        return self.requests.request(op, ids, by=by, args=args, priority=priority, delay=delay)
+
+    def batch_info(self, batch_id: int) -> dict | None:
+        return self.requests.batch_info(batch_id)
+
+    def cancel_batch(self, batch_id: int) -> int:
+        return self.requests.cancel_batch(batch_id)
+
+    def save_job(self, job: dict) -> None:
+        self.hoover.save_job(job)
+
+    def pack_kind(self, pk: PackKind) -> None:
+        """Register a kind of secondary pack (own `kind_packs` registry, never the main stream)."""
+        self.hoover.register_kind(pk)
+
+    def status(self, fn: Callable[[], Any]) -> None:
+        """A line (str) or lines (list[str]) for /status. Plain text: it is HTML-escaped for you. A raising
+        `fn` shows `<feature>: error` and nothing else breaks."""
+        self._status.append((self.current_feature or getattr(fn, "__name__", "status"), fn))
+
+    def status_lines(self) -> list[str]:
+        out: list[str] = []
+        for name, fn in self._status:
+            try:
+                res = fn()
+                for line in ([res] if isinstance(res, str) else list(res or [])):
+                    out.append(html.escape(str(line)))
+            except Exception as e:  # noqa: BLE001
+                log.exception("status line of %s failed", name)
+                out.append(html.escape(f"{name}: error ({type(e).__name__})"))
+        return out
+
+    def callbacks(self, prefix: str, priority: int = 40) -> Router:
+        """A router for callback_data `<prefix>:...` (prefix `[a-z]{1,4}`, unique across features). Only buttons
+        whose data starts with `<prefix>:` reach its handlers; unclaimed taps are answered by the fallback."""
+        if not PREFIX_RE.match(prefix):
+            raise ValueError(f"callback prefix {prefix!r} must match [a-z]{{1,4}}")
+        if prefix in self._cb_prefixes:
+            raise ValueError(f"callback prefix {prefix!r} is claimed by {self._cb_prefixes[prefix] or 'core'} "
+                             f"and again by {self.current_feature or 'core'}")
+        self._cb_prefixes[prefix] = self.current_feature
+        r = self.router(f"cb-{prefix}", priority)
+        r.callback_query.filter(F.data.startswith(prefix + ":"))
+        return r
+
+    def inline(self, priority: int = 40) -> Router:
+        """THE router for inline queries (only one feature may own it: search)."""
+        if self._inline_owner is not None:
+            raise ValueError(f"inline queries are owned by {self._inline_owner or 'core'}; "
+                             f"{self.current_feature or 'core'} cannot claim them too")
+        self._inline_owner = self.current_feature
+        return self.router("inline", priority)
+
+    def kv(self, prefix: str) -> "KV":
+        """A private slice of the key-value store: keys are stored as `<prefix>:<key>`. The prefix must match
+        `[a-z][a-z0-9_]*`, be unique, and not be one the core uses (store.RESERVED_KV)."""
+        if not KV_RE.match(prefix):
+            raise ValueError(f"kv prefix {prefix!r} must match [a-z][a-z0-9_]*")
+        if prefix in self.store.RESERVED_KV:
+            raise ValueError(f"kv prefix {prefix!r} is reserved for the core")
+        if prefix in self._kv_prefixes:
+            raise ValueError(f"kv prefix {prefix!r} is used by {self._kv_prefixes[prefix] or 'core'} "
+                             f"and again by {self.current_feature or 'core'}")
+        self._kv_prefixes[prefix] = self.current_feature
+        return KV(self.store, prefix)
+
+    def ensure(self, ddl: str, extra: tuple[str, ...] = ()) -> None:
+        """Create the feature's tables: every object must be named `<feature>_...` (or be listed in `extra`)."""
+        self.store.ensure(ddl, self.current_feature, extra)
+
+    def registry(self) -> dict[str, dict[str, str]]:
+        """Who owns what (ops, commands, tables, kv prefixes, callback prefixes), for the uniqueness test."""
+        return {"ops": {k: self.hoover.op_owner.get(k, "") for k in self.hoover.ops},
+                "commands": {k: s.feature for k, s in self.commands.items()},
+                "tables": dict(self.store.object_owners), "kv": dict(self._kv_prefixes),
+                "callbacks": dict(self._cb_prefixes),
+                "kinds": {k: "" for k in self.hoover.kinds}}
 
     def shutdown(self, fn: Callable) -> None:
         self._shutdown.append(fn)
@@ -234,6 +344,8 @@ class App:
             "hooks": self.hooks.snapshot(), "ops": dict(self.hoover.ops), "commands": dict(self.commands),
             "routers": list(self._routers), "every": list(self._every), "shutdown": list(self._shutdown),
             "sinks": list(self.alert_sinks), "services": dict(self.services), "guards": list(self.hoover.guards),
+            "status": list(self._status), "cb": dict(self._cb_prefixes), "inline": self._inline_owner,
+            "kv": dict(self._kv_prefixes), "op_owner": dict(self.hoover.op_owner), "kinds": dict(self.hoover.kinds),
         }
 
     def restore(self, s: dict) -> None:
@@ -243,6 +355,11 @@ class App:
         self._routers[:] = s["routers"]; self._every[:] = s["every"]; self._shutdown[:] = s["shutdown"]
         self.alert_sinks[:] = s["sinks"]; self.services.clear(); self.services.update(s["services"])
         self.hoover.guards[:] = s["guards"]
+        self._status[:] = s["status"]
+        self._cb_prefixes.clear(); self._cb_prefixes.update(s["cb"]); self._inline_owner = s["inline"]
+        self._kv_prefixes.clear(); self._kv_prefixes.update(s["kv"])
+        self.hoover.op_owner.clear(); self.hoover.op_owner.update(s["op_owner"])
+        self.hoover.kinds.clear(); self.hoover.kinds.update(s["kinds"])
 
     # ------------------------------------------------------------- chat side
     async def say(self, chat: int, text: str, *, reply_to: int | None = None, **kw) -> int | None:
@@ -333,20 +450,55 @@ class App:
         return n
 
     # ----------------------------------------------------------------- alerts
-    async def alert(self, title: str, body: str, key: str | None = None) -> None:
+    async def alert(self, title: str, body: str, key: str | None = None, *, priority: str = "default") -> None:
+        """Raise an alert through every sink. The owner-DM sink sends one per key per hour (until `resolve`);
+        other sinks see every call. `priority`: "low" | "default" | "high" (sinks may map it)."""
         for sink in list(self.alert_sinks):
             try:
-                await sink(title, body, key)
+                if _sink_takes_priority(sink):
+                    await sink(title, body, key, priority)
+                else:
+                    await sink(title, body, key)
             except Exception:  # noqa: BLE001
                 log.exception("alert sink failed")
 
-    async def _owner_dm_sink(self, title: str, body: str, key: str | None) -> bool:
+    async def resolve(self, key: str) -> None:
+        """The condition behind alert `key` is over: the DM sink may alert again at once if it recurs, and
+        every sink that has a `resolve(key)` attribute is told (e.g. to close an ntfy notification)."""
+        self._alert_last.pop(key, None)
+        for sink in list(self.alert_sinks):
+            fn = getattr(sink, "resolve", None)
+            if fn is None:
+                continue
+            try:
+                res = fn(key)
+                if inspect.isawaitable(res):
+                    await res
+            except Exception:  # noqa: BLE001
+                log.exception("alert sink resolve failed")
+
+    async def _owner_dm_sink(self, title: str, body: str, key: str | None, priority: str = "default") -> bool:
         k = key or title
         last = self._alert_last.get(k)
         if last is not None and self.now() - last < ALERT_INTERVAL:
             return False
         self._alert_last[k] = self.now()
         return await self.dm(self.cfg.owner_id, f"⚠️ <b>{title}</b>\n{body}") is not None
+
+    def watch_polling(self, bot: Bot | None = None) -> None:
+        """Record the time of every successful getUpdates in `poll_ok_at` (a request middleware on the session)."""
+        from aiogram.client.session.middlewares.base import BaseRequestMiddleware
+        from aiogram.methods import GetUpdates
+        app = self
+
+        class PollWatch(BaseRequestMiddleware):
+            async def __call__(self, make_request, b, method):
+                res = await make_request(b, method)
+                if isinstance(method, GetUpdates):
+                    app.poll_ok_at = app.now()
+                return res
+
+        (bot or self.bot).session.middleware(PollWatch())
 
     # ------------------------------------------------------------ commands
     def help_text(self, role: str) -> str:
@@ -390,6 +542,8 @@ class App:
         await self.hooks.fire("startup")
         if not any(n == "autodelete" for n, _, _ in self._every):
             self.every(15, self.sweep_autodelete, "autodelete")
+        if not any(n == "flush-deletes" for n, _, _ in self._every):
+            self.every(300, self.hoover.flush_all_deletes, "flush-deletes")
         self._tasks = [asyncio.create_task(self._loop(n, s, f)) for n, s, f in self._every]
 
     async def close(self) -> None:
@@ -457,3 +611,37 @@ class _Tracker:
             self._user(upd.inline_query.from_user)
         elif upd.chosen_inline_result is not None:
             self._user(upd.chosen_inline_result.from_user)
+
+
+def _sink_takes_priority(sink: Callable) -> bool:
+    try:
+        ps = inspect.signature(sink).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    return any(p.kind == p.VAR_POSITIONAL for p in ps) or \
+        len([p for p in ps if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]) >= 4
+
+
+class KV:
+    """A key-value slice (`app.kv(prefix)`): get / put / delete / keys, stored as `<prefix>:<key>`."""
+
+    def __init__(self, store: Store, prefix: str):
+        self.store, self.prefix = store, prefix
+
+    def _k(self, key: str) -> str:
+        return f"{self.prefix}:{key}"
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.store.get(self._k(key), default)
+
+    def put(self, key: str, value: Any) -> None:
+        self.store.put(self._k(key), value)
+
+    def delete(self, key: str) -> None:
+        self.store.delete(self._k(key))
+
+    def keys(self) -> list[str]:
+        n = len(self.prefix) + 1
+        return [r["key"][n:] for r in self.store.db.execute(
+            "SELECT key FROM kv WHERE key LIKE ? ESCAPE '\\' ORDER BY key",
+            (self.prefix.replace("_", "\\_") + ":%",))]

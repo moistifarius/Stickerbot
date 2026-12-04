@@ -70,13 +70,16 @@ def test_steal_photo_in_group_and_dm_media_rules(tmp_path):
         await t.h.start()
         await t.send(t.msg(user=FRIEND, text="/steal", reply=t.msg(user=RANDO, **photo)))
         await t.drain()
-        await t.send(t.msg(user=RANDO, chat=RANDO, **photo))   # untrusted DM
+        await t.send(t.msg(user=RANDO, chat=RANDO, **photo))   # a stranger's DM: never a reply
+        assert not [x for x in t.bot.texts() if "Only the owner" in x or "only use" in x]
+        await t.send(t.msg(user=RANDO, text="hi"))              # now RANDO is seen in the group: a member
+        await t.send(t.msg(user=RANDO, chat=RANDO, **photo))   # member, not trusted: told why
         await t.send(t.msg(user=OWNER, chat=OWNER, **photo))   # dupe now
 
     run(go())
     st = t.fake.sets["stickies_1_by_hooverbot"]["stickers"]
     assert len(st) == 1 and st[0].source == "upload"
-    assert any("Only the owner" in x for x in t.bot.texts())
+    assert len([x for x in t.bot.texts() if "Only the owner" in x]) == 1
     assert t.store.queue_size() == 0
 
 

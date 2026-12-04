@@ -240,7 +240,7 @@ def test_add_applied_and_the_reread_also_fails_is_still_one_copy_after_the_retry
 
     run(go())
     assert sticker_count(t) == 2 and len(calls(t, "add")) == 1        # a made the pack; b was sent ONCE, never blindly resent
-    assert t.store.sticker_for_uid("b")["status"] == "active" and t.store.get("inflight") is None
+    assert t.store.sticker_for_uid("b")["status"] == "active" and not t.store.db.execute("SELECT 1 FROM kv WHERE key LIKE 'inflight:%'").fetchone()
     assert t.h.stats["ok"] == 2 and t.store.queue_size() == 0
 
 
@@ -256,7 +256,7 @@ def test_create_applied_and_the_reread_also_fails_is_not_added_twice_after_the_r
     run(go())
     assert list(t.fake.sets) == [PACK] and sticker_count(t) == 1     # not adopted-and-added-again
     assert len(calls(t, "create")) == 1 and calls(t, "add") == []
-    assert t.store.is_seen("a") and t.store.pack(PACK) is not None and t.store.get("inflight") is None
+    assert t.store.is_seen("a") and t.store.pack(PACK) is not None and not t.store.db.execute("SELECT 1 FROM kv WHERE key LIKE 'inflight:%'").fetchone()
 
 
 def test_in_flight_marker_survives_a_restart(tmp_path):
@@ -269,7 +269,7 @@ def test_in_flight_marker_survives_a_restart(tmp_path):
         t.fake.fail_after["add"] = [net()]
         await t.send(t.msg(user=RANDO, **t.sticker("b")))
         await t.h.run_once()                                         # deferred: marker written, nothing resent
-        assert t.store.queue_size() == 1 and t.store.get("inflight")["uid"] == "b"
+        assert t.store.queue_size() == 1 and t.store.inflight_get("add", "b") is not None
         assert len(calls(t, "add")) == 1                            # b was sent once (a made the pack)
 
     run(go())
@@ -283,7 +283,7 @@ def test_in_flight_marker_survives_a_restart(tmp_path):
 
     run(go2())
     assert sticker_count(t2) == 2 and len(calls(t2, "add")) == 0     # the retry only looked, never sent
-    assert t2.store.get("inflight") is None
+    assert t2.store.inflight_get("add", "b") is None
 
 
 def test_manual_addition_is_not_mistaken_for_our_add(tmp_path):

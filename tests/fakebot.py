@@ -6,6 +6,8 @@ Switches for Telegram behaviour that only a live run can prove (see docs/live-ch
   stale_get_set       getStickerSet serves a frozen listing until `refresh(name)`
   edits_change_ids    edit methods (keywords, emoji, position) give the sticker a new file_id
   owner_started       False: calls that carry user_id fail like a user who never pressed Start
+Sticker sets remember their `sticker_type` ("regular" | "custom_emoji"; custom emoji sets hold `custom_limit`=200).
+`replace_sticker_in_set` swaps a sticker in place (fail_next / fail_after key: "replace").
 Failure injection: `fail_next[method]` raises BEFORE applying; `fail_after[method]` applies the
 request and THEN raises (a lost reply). Real error strings are used (research/09).
 DeleteStickerSet is recorded in `delete_set_calls`; conftest fails any test that makes one unless it
@@ -43,6 +45,7 @@ class FakeBot:
         FakeBot.instances.append(self)
         self.username = username
         self.limit = limit
+        self.custom_limit = 200
         self.sets: dict[str, dict] = {}  # name -> {"title", "stickers": [ns]}
         self.deleted_names: set[str] = set()
         self.files: dict[str, bytes] = {}
@@ -91,14 +94,14 @@ class FakeBot:
         data = getattr(src, "data", b"")
         return ("bytes", hashlib.sha256(data).hexdigest())
 
-    def _mk(self, inp):
+    def _mk(self, inp, sticker_type="regular"):
         n = next(_ids)
         src = inp.sticker
         kind = "upload" if not isinstance(src, str) else "file_id"
         uid = f"pu{n}"
         if kind == "file_id" and self.copies_keep_uid and src in self.file_uids:
             uid = self.file_uids[src]
-        return SimpleNamespace(file_id=f"pk{n}", file_unique_id=uid, type="regular",
+        return SimpleNamespace(file_id=f"pk{n}", file_unique_id=uid, type=sticker_type,
                                is_animated=(inp.format == "animated"), is_video=(inp.format == "video"),
                                emoji=inp.emoji_list[0], source=kind, format=inp.format, key=self._key(inp),
                                keywords=list(getattr(inp, "keywords", None) or []))
@@ -139,9 +142,10 @@ class FakeBot:
         stickers = list(s["stickers"])
         if self._stale and name in self._frozen:
             stickers = list(self._frozen[name])
-        return SimpleNamespace(name=name, title=s["title"], stickers=stickers)
+        return SimpleNamespace(name=name, title=s["title"], stickers=stickers,
+                               sticker_type=s.get("sticker_type", "regular"))
 
-    async def create_new_sticker_set(self, user_id, name, title, stickers):
+    async def create_new_sticker_set(self, user_id, name, title, stickers, sticker_type=None):
         self.calls.append(("create", name, len(stickers)))
         self._maybe_fail("create")
         self._check_owner()
@@ -149,7 +153,9 @@ class FakeBot:
             raise bad(NAME_TAKEN)
         for i in stickers:
             self._check_input(i)
-        self.sets[name] = {"title": title, "stickers": [self._mk(i) for i in stickers]}
+        stype = sticker_type or "regular"
+        self.sets[name] = {"title": title, "sticker_type": stype,
+                           "stickers": [self._mk(i, stype) for i in stickers]}
         self._fail_after("create")
         return True
 
@@ -159,15 +165,30 @@ class FakeBot:
         self._check_owner()
         if name not in self.sets:
             raise bad("STICKERSET_INVALID")
-        if len(self.sets[name]["stickers"]) >= self.limit:
+        stype = self.sets[name].get("sticker_type", "regular")
+        if len(self.sets[name]["stickers"]) >= (self.custom_limit if stype == "custom_emoji" else self.limit):
             raise bad("STICKERS_TOO_MUCH")
         self._check_input(sticker)
-        new = self._mk(sticker)
+        new = self._mk(sticker, stype)
         merged = self.add_merges_silently and any(s.key == new.key for s in self.sets[name]["stickers"])
         if not merged:
             self.sets[name]["stickers"].append(new)
         self._fail_after("add")
         return True
+
+    async def replace_sticker_in_set(self, user_id, name, old_sticker, sticker):
+        self.calls.append(("replace", name, old_sticker))
+        self._maybe_fail("replace")
+        self._check_owner()
+        if name not in self.sets:
+            raise bad("STICKERSET_INVALID")
+        stickers = self.sets[name]["stickers"]
+        for i, st in enumerate(stickers):
+            if st.file_id == old_sticker:
+                stickers[i] = self._mk(sticker, self.sets[name].get("sticker_type", "regular"))
+                self._fail_after("replace")
+                return True
+        raise bad("STICKER_INVALID")
 
     async def delete_sticker_from_set(self, sticker):
         self.calls.append(("delete", sticker))

@@ -55,7 +55,7 @@ class Rebuilder:
         items: list[dict] = []
         seen: set[str] = set()
         for name in names:
-            sset = await self.h._get_set(name)
+            sset = await self.h.get_set(name)
             if sset is None:
                 continue
             for pos, s in enumerate(sset.stickers):
@@ -185,7 +185,7 @@ class Rebuilder:
         for r in self.store.packs():
             if r["name"] in frozen:
                 continue
-            sset = await self.h._get_set(r["name"])
+            sset = await self.h.get_set(r["name"])
             new_total += len(sset.stickers) if sset else 0
         if new_total < total:
             return (f"Check failed: the new packs hold {new_total} stickers on Telegram but {total} were "

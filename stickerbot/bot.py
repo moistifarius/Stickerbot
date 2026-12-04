@@ -24,7 +24,8 @@ from . import redact as redaction
 from .app import ALLOWED_UPDATES, App
 from .clock import Clock
 from .config import Config
-from .engine import Hoover, emoji_from_caption, is_missing_set_error
+from .engine import Hoover, Transient, emoji_from_caption, is_missing_set_error
+from .ops import Busy, Unknown
 from .features import load_features
 from .rebuild import Rebuilder
 from .store import Store
@@ -53,7 +54,7 @@ Every sticker posted where I can see it lands in our packs (no duplicates).
 DM me a photo, image, GIF or short video (trusted users) to make a sticker; put an emoji in the caption to tag it."""
 
 
-def sticker_job(msg: Message, *, troll: bool = False) -> dict | None:
+def sticker_job(msg: Message) -> dict | None:
     st = msg.sticker
     if st is None or st.type == "custom_emoji":
         return None
@@ -94,6 +95,7 @@ def media_job(msg: Message) -> dict | None:
 
 def with_origin(job: dict, msg: Message, origin: str, **extra) -> dict:
     job.update({"chat_id": msg.chat.id, "message_id": msg.message_id,
+                "msg_date": msg.date.timestamp() if msg.date else None,   # Ctx.late compares it with now
                 "user_id": msg.from_user.id if msg.from_user else None,
                 "private": msg.chat.type == "private", "origin": origin})
     job.update(extra)
@@ -167,7 +169,8 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
             f" · features: {', '.join(app.features['loaded']) or 'none'}\n"
             f"• Packs: {len(store.packs())} · current: "
             f"{html.escape(cur['name']) + ' (' + str(cur['count']) + ')' if cur else 'none (next sticker makes one)'}\n"
-            f"• Last error: <code>{html.escape(s['last_error'][:200] or '—')}</code>")
+            f"• Last error: <code>{html.escape(s['last_error'][:200] or '—')}</code>"
+            + "".join("\n• " + line for line in app.status_lines()))
 
     @app.command("logs", "Recent log lines", "owner")
     async def logs_cmd(msg: Message, command: CommandObject) -> None:
@@ -228,12 +231,16 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
             await app.respond(msg, "Nothing to undo.")
             return
         try:
-            pack, deferred = await hoover.remove_row(row["id"])
+            pack, deferred = await hoover.remove_row(row["id"], by=f"user:{uid(msg)}", reason="undo")
         except TelegramBadRequest as e:
             await app.respond(msg, f"Telegram said: <code>{html.escape(e.message)}</code> (removal is recorded)")
             return
+        except Transient:
+            await app.respond(msg, "The removal is recorded; Telegram could not be reached, the delete will retry.")
+            return
         await app.respond(msg, f"Removed the last sticker from {html.escape(pack)}." + (
-            " It is the pack's only sticker, so Telegram's delete waits for the next add." if deferred else ""))
+            " Telegram's delete is deferred: it waits for the next add (or a retry if Telegram was unreachable)."
+            if deferred else ""))
 
     @app.command("remove", "Reply to one of our stickers to remove it (it will not be hoovered again)", "owner")
     async def remove_cmd(msg: Message) -> None:
@@ -244,11 +251,15 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
         try:
             row = store.sticker_by_pack_uid(target.file_unique_id, active_only=True)
             if row:
-                await hoover.remove_row(row["id"])
+                await hoover.remove_row(row["id"], by=f"user:{uid(msg)}", reason="remove")
             else:
                 await hoover.tg(lambda: bot.delete_sticker_from_set(sticker=target.file_id), "delete")
         except TelegramBadRequest as e:
             await app.respond(msg, f"Telegram said: <code>{html.escape(e.message)}</code>")
+            return
+        except Transient:
+            await app.respond(msg, "Telegram could not be reached; if it was one of our stickers the removal is "
+                                   "recorded and the delete will retry.")
             return
         await app.respond(msg, "Removed 🗑")
 
@@ -258,7 +269,17 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
         if not rows:
             await app.respond(msg, "Nothing is removed.")
             return
-        lines = [f"#{r['id']} {html.escape(r['emoji'] or '')} {html.escape(r['pack_name'])}" for r in rows]
+        now = app.now()
+
+        def age(t: float | None) -> str:
+            if not t:
+                return "?"
+            s = max(0, int(now - t))
+            return f"{s // 86400}d" if s >= 86400 else f"{s // 3600}h" if s >= 3600 else f"{s // 60}m"
+
+        lines = [f"#{r['id']} {html.escape(r['emoji'] or '')} {html.escape(r['pack_name'])} — "
+                 f"{html.escape(r['removed_by'] or '?')}, {html.escape(r['removed_reason'] or '?')}, "
+                 f"{age(r['removed_at'])} ago" for r in rows]
         await app.respond(msg, "🗑 <b>Removed</b> (/restore &lt;number&gt;)\n" + "\n".join(lines))
 
     @app.command("restore", "Put a removed sticker back: /restore <number>", "owner")
@@ -268,11 +289,11 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
         if row is None or row["status"] != "removed":
             await app.respond(msg, "Usage: /restore <number> (see /removed).")
             return
-        fmt = row["fmt"] or hoover.archive.format_of(row["archive"]) or "static"
-        hoover.enqueue(with_origin(
-            {"kind": "sticker", "file_id": row["pack_file_id"], "uid": row["source_uid"], "format": fmt,
-             "emoji": row["emoji"], "force": True, "from_archive": row["archive"], "explain": True},
-            msg, "command"))
+        try:   # a worker op: a row whose Telegram delete is still pending is just un-removed (no re-add)
+            app.request("restore", [row["id"]], by=f"user:{uid(msg)}")
+        except (Busy, Unknown):
+            await app.respond(msg, "That one is already being handled.")
+            return
         await app.respond(msg, "Putting it back…", output=False)
 
     @app.command("steal", "Reply to a photo/GIF/video/sticker to add it (also un-blocks a removed one)", "trusted")
@@ -290,7 +311,8 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
             log.info("steal refused: %s", reason)
             return
         hoover.enqueue(with_origin(job, src, "steal", user_id=uid(msg), private=msg.chat.type == "private",
-                                   send_result=True, reply_to=msg.message_id, force=True))
+                                   send_result=True, reply_to=msg.message_id, force=True,
+                                   msg_date=msg.date.timestamp() if msg.date else None))
         await app.react(msg.chat.id, msg.message_id, "👀")
 
     @app.command("grab", "Hoover a whole pack (reply to a sticker, or give a pack link)", "trusted")
@@ -334,7 +356,7 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
         if not job:
             return
         private = msg.chat.type == "private"
-        job = with_origin(job, msg, "dm" if private else "hoover", troll=not private, react_dup=private)
+        job = with_origin(job, msg, "dm" if private else "hoover", react_dup=private)
         reason = await hoover.admit(job, msg)
         if reason:
             log.debug("sticker not admitted: %s", reason)
@@ -347,6 +369,8 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
 
     @intake.message(F.chat.type == "private", F.photo | F.animation | F.video | F.video_note | F.document)
     async def on_media(msg: Message) -> None:
+        if app.role_of(uid(msg)) == "anyone":
+            return   # a stranger's DM never causes a reply
         if not app.can(uid(msg), "trusted"):
             await app.say_plain(msg.chat.id, "Only the owner's friends can turn media into stickers. "
                                              "Stickers are always welcome.", reply_to=msg.message_id)
@@ -410,6 +434,7 @@ async def main() -> None:
     bot = Bot(cfg.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     app = build_app(cfg, bot, store)
 
+    app.watch_polling(bot)
     await app.start()
     if app.group_id() is None:
         log.warning("No group is bound: nothing is hoovered from groups. Set GROUP_ID or send /bind in the group.")

@@ -76,7 +76,9 @@ class RecBot(Bot):
         if name == "AddStickerToSet":
             return await f.add_sticker_to_set(m.user_id, m.name, m.sticker)
         if name == "CreateNewStickerSet":
-            return await f.create_new_sticker_set(m.user_id, m.name, m.title, m.stickers)
+            return await f.create_new_sticker_set(m.user_id, m.name, m.title, m.stickers, m.sticker_type)
+        if name == "ReplaceStickerInSet":
+            return await f.replace_sticker_in_set(m.user_id, m.name, m.old_sticker, m.sticker)
         if name == "DeleteStickerSet":
             return await f.delete_sticker_set(m.name)
         if name == "DeleteStickerFromSet":
