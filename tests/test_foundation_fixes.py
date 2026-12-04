@@ -376,7 +376,7 @@ def test_late_messages_are_flagged_and_origin_is_exposed(tmp_path):
 
 # ------------------------------------------------------------------ trolls are out of the engine
 def test_app_has_a_seedable_rng_and_the_engine_never_trolls(tmp_path):
-    t = H(tmp_path, luke_id=7)
+    t = H(tmp_path, environ={"TROLL_USER_ID": "7", "TROLL_NAME": "Zed"})
     assert isinstance(t.app.rng, random.Random)
 
     async def go():
@@ -384,7 +384,7 @@ def test_app_has_a_seedable_rng_and_the_engine_never_trolls(tmp_path):
         await post(t, *[f"s{i}" for i in range(10)])
 
     run(go())
-    assert not [x for x in t.bot.texts() if "Luke" in x]
+    assert not [x for x in t.bot.texts() if "Zed" in x]
 
 
 # ------------------------------------------------------------------ job state

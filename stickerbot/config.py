@@ -22,8 +22,6 @@ class Config:
     pack_title: str = ""  # "" -> "<Basename> <n>"
     data_dir: Path = Path("/data")
     extra_packs: list[str] = field(default_factory=list)
-    luke_id: int = 0
-    troll_chance: float = 1.0
     allowed_users: set[int] = field(default_factory=set)
     allowed_chats: set[int] = field(default_factory=set)
     hoover_groups: bool = True
@@ -80,8 +78,6 @@ class Config:
             pack_title=env.get("PACK_TITLE", ""),
             data_dir=data_dir,
             extra_packs=_list(env.get("EXTRA_PACKS", "")),
-            luke_id=int(env.get("LUKE_ID", "0") or 0),
-            troll_chance=float(env.get("TROLL_CHANCE", "1.0")),
             allowed_users=_ids(env.get("ALLOWED_USERS", "")),
             allowed_chats=_ids(env.get("ALLOWED_CHATS", "")),
             hoover_groups=env.get("HOOVER_GROUPS", "1").lower() not in ("0", "false", "no"),

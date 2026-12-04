@@ -12,3 +12,7 @@ services:
       options:
         max-size: 10m
         max-file: "3"
+    # Web gallery (GALLERY_ENABLED=1): publish the fixed container port only on a trusted interface,
+    # and set GALLERY_BIND=0.0.0.0 in .env so the mapping works. Never expose it to the internet in password mode.
+    #ports:
+    #  - "${GALLERY_BIND_ADDR:-127.0.0.1}:${GALLERY_HOST_PORT:-8790}:8790"

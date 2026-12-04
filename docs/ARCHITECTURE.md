@@ -264,8 +264,8 @@ app.catalog.drop_copy(copy_id)                                         # row gon
 * Tables: `batches(id, op, "by", total, created, finished, ok, dup, failed, cancelled, errors)`; jobs got `state` and `batch` columns.
   `/restore` is a `restore` request.
 
-**Trolls** are no longer sent by the engine (the `troll` job flag, `TROLLS` and the per-add line are gone). `cfg.luke_id` stays only as a
-fallback default for the ignore feature's `TROLL_USER_ID`; use `app.rng` so the cap and chance are testable.
+**Trolls** are no longer sent by the engine (the `troll` job flag, `TROLLS` and the per-add line are gone).
+The old friend-id and chance config fields are gone (the ignore feature reads `TROLL_USER_ID`, `TROLL_NAME`, `TROLL_CHANCE` itself); use `app.rng` so the cap and chance are testable.
 
 ## Tests
 

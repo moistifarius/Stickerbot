@@ -33,7 +33,7 @@ videos into stickers, and grab whole packs.
 ## Run (Docker)
 
 ```bash
-cp .env.example .env    # fill BOT_TOKEN and OWNER_ID
+cp .env.example .env    # fill BOT_TOKEN, OWNER_ID and GROUP_ID
 mkdir -p data && chown 99:100 data
 docker compose up -d --build
 docker compose logs -f
@@ -42,7 +42,7 @@ docker compose logs -f
 Requirements on the Telegram side:
 1. Use the **same bot token** as before. Packs belong to the bot that created them.
 2. The owner (`OWNER_ID`) must have opened a DM with the bot and pressed **Start**.
-3. To see stickers in groups, turn off **Group Privacy** in @BotFather (`/setprivacy` → Disable) and re-add the bot, or make it a group admin.
+3. To see stickers in groups, turn off **Group Privacy** and enable inline mode in @BotFather (see "BotFather setup" below), and re-add the bot, or make it a group admin.
 
 Configuration is documented in `.env.example`. The container runs as 99:100 and has
 a heartbeat healthcheck.
@@ -67,3 +67,60 @@ logic, and real ffmpeg and Pillow for the media conversion.
 - **Safer adds:** after a network error the bot looks at the pack before it resends, so a lost reply does not double-add.
 - **Quiet group:** reactions only; owner commands typed in the group answer in the owner's DM; failure notes go to the user's DM or delete themselves after a minute.
 - **Features:** drop a module in `stickerbot/features/` (see `docs/ARCHITECTURE.md`).
+
+## v2.2 features
+
+Every feature is a module in `stickerbot/features/` with its own page in `docs/features/`, settings in `.env.example`
+and live-only facts in `docs/live-checks/`. Any of them can be switched off with `FEATURES_DISABLED`.
+
+- **Inline search** (`search`): `@bot cat` in any chat searches every hoovered sticker by emoji, keyword, source pack and adder. Only people seen in the group (plus `ALLOWED_USERS` and the owner) get results. Also fills Telegram's own per-sticker search keywords.
+- **Best-of pack** (`bestof`): counts how often each sticker is sent in the group and keeps an auto-refreshed top-120 pack.
+- **Pack titles and covers** (`packmeta`): date-range titles, thumbnail covers, `/cover`.
+- **Look-alike detection** (`lookalike`): the same picture re-posted from another pack is found by a perceptual hash (first frame for video). Mode `LOOKALIKE=auto|flag|off`.
+- **Veto button** (`veto`): anyone in the group can undo an add with one tap for about a minute.
+- **Ignore lists, pause, troll cap** (`ignore`, `trolls`): `/ignore`, `/unignore`, `/ignored`, `/pause`, `/resume`; teasing lines are off until `TROLL_USER_ID` and `TROLL_NAME` are set, and capped per day.
+- **Quote stickers and captions** (`quote`): `/quote` on a message makes a sticker with the sender's name and avatar; `/text` adds a caption to a photo.
+- **Background removal** (`cutout`): photos are cut out by a ComfyUI GPU box (`COMFYUI_URL`). If it is down the photo is added uncut.
+- **Smarter clips** (`clip`): picks the best 3 seconds of a video; `/clip 4.5` chooses the start.
+- **Custom emoji** (`emoji`): `/emoji` makes a 100x100 custom emoji copy of a sticker.
+- **Export** (`export`): `/export` zips a pack and sends it to your DM.
+- **Web gallery** (`gallery`): browse, retag, delete and move stickers. Password mode for the LAN; Cloudflare Access mode only after the operator approves it.
+- **Alerts** (`alerts`): ntfy push, a heartbeat monitor, self-checks and `/alerts`.
+
+## Commands by role
+
+Roles: **owner**, **trusted** (`ALLOWED_USERS`, or all members with `TRUST_MEMBERS=1`), **member** (seen in the bound group), **anyone**. `/help` shows what your role may use.
+
+| Role | Commands |
+|---|---|
+| anyone | `/help`, `/packs` |
+| member | `/quote`, `/bestof`, inline search, the veto button |
+| trusted | `/steal`, `/grab`, `/text`, `/clip`, `/emoji`, `/cover`, `/export`, `/ignore`, `/unignore`, `/ignored`, `/pause`, `/resume` |
+| owner | `/bind`, `/status`, `/logs`, `/undo`, `/remove`, `/removed`, `/restore`, `/rebuild`, `/reindex`, `/lookalikes`, `/alerts` |
+
+The exact role of each command is in the registry (`app.command(name, desc, role)`); a test walks every command with a lower role.
+
+## BotFather setup
+
+1. Create the bot, put its token in `BOT_TOKEN`.
+2. `/setprivacy` → **Disable** (and re-add the bot to the group, or make it an admin) so it sees group stickers.
+3. `/setinline` → set a placeholder, for example "search stickers". Needed for inline search.
+4. `/setinlinefeedback` → **Enabled** (100%). Needed for the recent-picks list.
+5. Check with `/status` (search shows "inline mode on") and the start-up log; the alerts feature warns when privacy or inline mode is wrong.
+
+## Security notes
+
+- Group binding is fail-closed: nothing is hoovered from groups until `GROUP_ID` or `/bind` is set.
+- Commands are role-checked before the handler runs; protective hooks (ignore, veto, look-alike) fail closed.
+- The gallery has two auth modes, exactly one at a time. Password mode is for a trusted LAN only: publish its port on a trusted interface (see the commented `ports` lines in `docker-compose.yml`) and never put a public hostname in front of it. Access mode verifies the Cloudflare Access token itself.
+- Tokens are redacted from every log line; the ntfy topic and ComfyUI URL are not logged. Keep `.env` out of git.
+- Deleting a pack is never done without the owner's confirmation; removals keep the catalogue row.
+
+## Live checks
+
+Nothing in v2.2 has run against live Telegram. Each feature lists what to prove, with fallbacks, in `docs/live-checks/`:
+[foundation](docs/live-checks/foundation.md), [search](docs/live-checks/search.md), [bestof](docs/live-checks/bestof.md),
+[packmeta](docs/live-checks/packmeta.md), [lookalike](docs/live-checks/lookalike.md), [veto](docs/live-checks/veto.md),
+[ignore](docs/live-checks/ignore.md), [quote](docs/live-checks/quote.md), [cutout](docs/live-checks/cutout.md),
+[clip](docs/live-checks/clip.md), [emoji](docs/live-checks/emoji.md), [export](docs/live-checks/export.md),
+[gallery](docs/live-checks/gallery.md), [alerts](docs/live-checks/alerts.md).
