@@ -93,6 +93,28 @@ def media_job(msg: Message) -> dict | None:
     return None
 
 
+VARIANTS = {"raw": ("off", "#cut=0"), "cut": ("force", "#cut=1")}
+
+
+def split_variant(caption: str | None) -> tuple[str | None, str | None]:
+    """A leading `raw` or `cut` word of a DM caption -> (variant, caption without it)."""
+    parts = (caption or "").split(None, 1)
+    if parts and parts[0].lower() in VARIANTS:
+        return parts[0].lower(), (parts[1].strip() if len(parts) > 1 else "") or None
+    return None, caption
+
+
+def apply_variant(job: dict, variant: str | None) -> bool:
+    """Mark a photo/image job as `raw` (never cut) or `cut` (must be cut). The variant is part of the job key,
+    so the uncut and the cut version of one photo are different stickers. False for anything else."""
+    if variant not in VARIANTS or job.get("kind") != "media" or job.get("media") not in ("photo", "image"):
+        return False
+    mode, suffix = VARIANTS[variant]
+    job["cutout"] = mode
+    job["uid"] = job["uid"].split("#")[0] + suffix
+    return True
+
+
 def with_origin(job: dict, msg: Message, origin: str, **extra) -> dict:
     job.update({"chat_id": msg.chat.id, "message_id": msg.message_id,
                 "msg_date": msg.date.timestamp() if msg.date else None,   # Ctx.late compares it with now
@@ -297,11 +319,15 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
         await app.respond(msg, "Putting it back…", output=False)
 
     @app.command("steal", "Reply to a photo/GIF/video/sticker to add it (also un-blocks a removed one)", "trusted")
-    async def steal_cmd(msg: Message) -> None:
+    async def steal_cmd(msg: Message, command: CommandObject) -> None:
         src = msg.reply_to_message
         job = src and (sticker_job(src) or media_job(src))
         if not job:
             await app.respond(msg, "Reply to a sticker, photo, GIF or video with /steal.")
+            return
+        word = (command.args or "").split(None, 1)[0].lower() if (command.args or "").strip() else None
+        if word in VARIANTS and not apply_variant(job, word):
+            await app.respond(msg, "raw and cut only work on photos and image files.")
             return
         if store.is_seen(job["uid"]):
             await app.respond(msg, "Already got that one 👌", output=False)
@@ -379,6 +405,9 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
         if not job:
             await app.say_plain(msg.chat.id, "I can only use images, GIFs and videos.", reply_to=msg.message_id)
             return
+        word, rest = split_variant(job.get("caption"))
+        if word and apply_variant(job, word):
+            job["caption"] = rest
         if store.is_seen(job["uid"]):
             await app.react(msg.chat.id, msg.message_id, "👌")
             return
