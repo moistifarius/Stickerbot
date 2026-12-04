@@ -86,7 +86,7 @@
       return el("div", { className: "plain", textContent: alt || "?" }, el("small", { textContent: "not archived yet" }));
     }
     if (item.format === "video") {
-      if (!large && item.thumb) return el("img", { src: item.thumb, alt, loading: "lazy", decoding: "async" });
+      if (!large && item.thumb) return thumbImg(item, alt, "▶");
       const v = el("video", { muted: true, loop: true, playsInline: true, preload: "none", ariaLabel: alt });
       v.dataset.src = item.media;
       return v;
@@ -96,7 +96,17 @@
       box.dataset.src = item.lottie;
       return box;
     }
-    return el("img", { src: large ? item.media : (item.thumb || item.media), alt, loading: "lazy", decoding: "async" });
+    if (large || !item.thumb) return el("img", { src: item.media, alt, loading: "lazy", decoding: "async" });
+    return thumbImg(item, alt, null);
+  }
+  // a thumbnail that cannot be made (404): fall back to the original file, or to a plain mark for video
+  function thumbImg(item, alt, mark) {
+    const img = el("img", { src: item.thumb, alt, loading: "lazy", decoding: "async" });
+    img.addEventListener("error", () => {
+      if (mark === null && img.dataset.fell !== "1") { img.dataset.fell = "1"; img.src = item.media; }
+      else if (mark !== null) img.replaceWith(el("div", { className: "plain", textContent: mark }));
+    });
+    return img;
   }
 
   async function wake(node) {
