@@ -313,3 +313,31 @@ def test_url_never_in_logs_and_feature_can_be_disabled(tmp_path, caplog):
     go(tmp_path, body, mode="job_error")
     t = H(tmp_path / "off", features=[("cutout", cut_mod.setup)], features_disabled={"cutout"})
     assert "cutout" not in t.app.services
+
+
+def test_forced_cut_deadline_fires_inside_the_hook_and_adds_nothing(tmp_path, monkeypatch):
+    """A stalled server must end in HookAbort from the hook itself, not in the hooks layer's fail-open timeout."""
+    monkeypatch.setattr(comfy, "POLL", 0.05)
+
+    async def body(r):
+        monkeypatch.setattr(cut_mod, "HOOK_LIMIT", 16.0)  # the cut gets about one second, the budget is 5
+        r.c.budget = 5
+        await r.steal("cut", group=False)
+        await r.t.drain(advance=True)
+        assert r.t.store.sticker_for_uid("m:ph1#cut=1") is None
+        assert r.t.store.sticker_for_uid("m:ph1") is None
+        assert r.c.counts["uncut:timeout"] == 1
+        assert any("Not added: the image server took too long." in x for x in r.texts(FRIEND))
+        assert "/interrupt" in r.fake.paths() and "/history" in r.fake.paths()    # the clean-up still ran
+    go(tmp_path, body, mode="slow")
+
+
+def test_clean_budget_and_margin_stay_below_the_hook_limit():
+    import asyncio
+    loop = asyncio.new_event_loop()
+    try:
+        assert cut_mod.HOOK_MARGIN >= 45
+        assert cut_mod.Cutout._clean_budget(loop, loop.time()) <= cut_mod.CLEAN_MAX
+        assert cut_mod.Cutout._clean_budget(loop, loop.time() - 200) >= 1.0
+    finally:
+        loop.close()

@@ -57,4 +57,5 @@ ComfyUI returned outside its temp folder.
 LoadImage -> LoadBackgroundRemovalModel + RemoveBackground -> InvertMask -> JoinImageWithAlpha ->
 PreviewImage (temp folder). The InvertMask node is required: RemoveBackground returns a foreground mask.
 Only one request of ours is ever in ComfyUI's queue, and a cut holds the bot's single worker for at most the
-time budget.
+time budget. The cut also runs under a hard deadline of the hook limit minus 15 s, enforced inside the hook, so the
+hook layer's own (fail-open) timeout never fires: a stall ends as `uncut:timeout` (refused with `/steal cut`).

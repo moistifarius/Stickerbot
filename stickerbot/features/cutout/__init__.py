@@ -22,7 +22,9 @@ log = logging.getLogger("stickerbot")
 FAIL_LIMIT = 3          # consecutive real failures before the alert and the hold
 HOLD_SECONDS = 300
 DOWN_ALERT_AFTER = 1800
-HOOK_MARGIN = 25        # seconds kept free below the transform hook's time limit for the clean-up
+HOOK_MARGIN = 45        # seconds kept free below the transform hook limit for polling overruns and the clean-up
+CLEAN_RESERVE = 15.0    # the hard deadline of the cut ends this long before the hook limit; the clean-up lives there
+CLEAN_MAX = 10.0
 MIN_BUDGET = 10
 HOOK_LIMIT = 120.0      # hooks.DEFAULT_TIMEOUTS["transform"]
 
@@ -131,6 +133,8 @@ class Cutout:
 
     # --------------------------------------------------------------------- hooks
     async def transform(self, ctx) -> None:
+        loop = asyncio.get_running_loop()
+        started = loop.time()
         job = ctx.job
         force = job.get("cutout") == "force"
 
@@ -175,17 +179,20 @@ class Cutout:
             self.app.save_job(job)
         note, out, reason = "cut", None, ""
         try:
-            raw = await self.comfy.cut(prep.png, t, budget=self.budget, opened=opened)
-            out = await asyncio.to_thread(image.finish, raw, prep.size)
+            hard = max(1.0, HOOK_LIMIT - CLEAN_RESERVE - (loop.time() - started))
+            out = await asyncio.wait_for(self._run(prep, t, opened), hard)   # the hook-level timeout must never fire
         except Uncut as e:
             note, reason = "uncut:" + e.reason, e.reason
             log.info("cutout job=%s %s (%s)", job.get("_id"), note, e.detail)
+        except asyncio.TimeoutError:
+            note, reason = "uncut:timeout", "timeout"
+            log.info("cutout job=%s %s (deadline)", job.get("_id"), note)
         except image.UselessMask:
             note, reason = "uncut:mask", "mask"
         except image.BadResult:
             note, reason = "uncut:failed", "failed"
         finally:                                        # also on cancellation (the bot stopping)
-            if "cutout_open" in state and await self.comfy.cleanup(t):
+            if "cutout_open" in state and await self.comfy.cleanup(t, budget=self._clean_budget(loop, started)):
                 state.pop("cutout_open", None)
                 self.app.save_job(job)
         if note == "cut":
@@ -196,6 +203,14 @@ class Cutout:
         log.info("cutout job=%s %s", job.get("_id"), note)
         if force and note != "cut":
             raise HookAbort(self._refusal(reason))
+
+    async def _run(self, prep, t, opened) -> bytes:
+        raw = await self.comfy.cut(prep.png, t, budget=self.budget, opened=opened)
+        return await asyncio.to_thread(image.finish, raw, prep.size)
+
+    @staticmethod
+    def _clean_budget(loop, started) -> float:
+        return min(CLEAN_MAX, max(1.0, HOOK_LIMIT - 2.0 - (loop.time() - started)))
 
     @staticmethod
     def _refusal(reason: str) -> str:
