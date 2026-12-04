@@ -14,6 +14,7 @@ GIF (or sped it up). Now it looks at the video and takes the liveliest 3 seconds
 * `/clip 4.5` in the caption of a video you DM to the bot works as well (trusted users only, DM only; a caption in
   a message somebody else wrote and you `/steal` is ignored on purpose).
 * If the start is past the end of the video the user is told "That video is only X s long" and nothing is added.
+* Usage and refusal texts stay in a DM; in a group they go to the user's DM or delete themselves after 60 s.
 * `/clip` on something that is already in the packs says so; remove it first (`/undo` or `/remove`) and run `/clip`
   again. If the removal could not be carried out yet (it was the last sticker of its pack), `/clip` just puts the old
   sticker back unchanged.

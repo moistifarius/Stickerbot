@@ -162,23 +162,30 @@ def setup(app) -> None:
 
     app.hooks.on("transform", transform, order=ORDER, owner="clip", timeout=timeout * 3 + 15)
 
+    async def tell(msg, text: str) -> None:
+        """A usage / refusal text: kept in a DM, self-deleting after 60 s in a group (the noise rule)."""
+        if msg.chat.type == "private":
+            await app.respond(msg, text)
+        else:
+            await app.explain(msg, text)
+
     @app.command("clip", "Reply to a video/GIF: /clip 4.5 starts the sticker at 4.5 s (plain /clip: I pick)", "trusted")
     async def clip_cmd(msg, command) -> None:
         src = msg.reply_to_message
         job = src and media_job(src)
         if not job or job["media"] not in MEDIA_KINDS:
-            await app.explain(msg, USAGE)
+            await tell(msg, USAGE)
             return
         start = None
         if command.args:
             try:
                 start = parse_start(command.args.split()[0])
             except ValueError:
-                await app.explain(msg, USAGE)
+                await tell(msg, USAGE)
                 return
         row = app.store.sticker_for_uid(job["uid"])
         if app.store.is_seen(job["uid"]) and (row is None or row["status"] != "removed"):
-            await app.explain(msg, "That one is already in the packs. Remove it (/undo or /remove), then /clip again.")
+            await tell(msg, "That one is already in the packs. Remove it (/undo or /remove), then /clip again.")
             return
         user = msg.from_user.id if msg.from_user else None
         if await app.hoover.admit(with_origin(dict(job), msg, "command"), msg):

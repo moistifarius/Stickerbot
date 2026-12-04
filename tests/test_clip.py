@@ -196,7 +196,7 @@ def test_an_analysis_timeout_falls_back_to_the_beginning(tmp_path, seen, monkeyp
 
 def test_a_real_hang_is_cut_off_by_clip_timeout(tmp_path, seen, monkeypatch):
     """ffmpeg that never answers: the real runner times out (CLIP_TIMEOUT floor 1 s) and the add goes ahead."""
-    monkeypatch.setattr(ca, "analyse_cmd", lambda *a, **kw: ["sleep", "60"])
+    monkeypatch.setattr(ca, "analyse_cmd", lambda *a, **kw: ["sleep", "61.37"])
     t = make(tmp_path, env={"CLIP_TIMEOUT": 1})
 
     async def go():
@@ -454,21 +454,32 @@ def test_hook_runs_before_other_transforms(tmp_path):
     assert clipmod.ORDER < 50
 
 
+def _running(marker: str) -> bool:
+    """Is a process with this argument alive? (the slim image has no ps: read /proc)"""
+    for p in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            if marker.encode() in p.read_bytes():
+                return True
+        except OSError:
+            pass
+    return False
+
+
 def test_the_hook_survives_a_cancelled_analysis_without_leaking_ffmpeg(tmp_path, monkeypatch):
     t = make(tmp_path)
-    monkeypatch.setattr(ca, "analyse_cmd", lambda *a, **kw: ["sleep", "60"])
+    monkeypatch.setattr(ca, "analyse_cmd", lambda *a, **kw: ["sleep", "61.37"])
 
     async def go():
         ctx = Ctx(job={"kind": "media", "media": "video", "uid": "m:x", "origin": "dm"}, kind="media", fmt="video",
                   data=make_burst(15, ((6, 9),)))
         task = asyncio.ensure_future(t.app.hooks.transform(ctx))
         await asyncio.sleep(0.5)
+        assert _running("61.37")          # proves the check can see it
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
     run(go())
-    out = subprocess.run(["sh", "-c", "ps -eo args | grep -c '^sleep 60'"], capture_output=True, text=True).stdout.strip()
-    assert out in ("0", "")
+    assert not _running("61.37")      # a unique marker: no leftover ffmpeg stand-in
 
 
 # --------------------------------------------------------------------------- loops
@@ -506,6 +517,7 @@ def test_a_clean_loop_is_cut_when_loops_are_on(tmp_path):
 def test_loops_end_to_end_through_the_real_converter_for_a_gif(tmp_path):
     """The re-encoded loop is mp4 bytes while the job still says .gif: the converter must cope."""
     t = make(tmp_path, env={"CLIP_LOOPS": 1})
+    notes = []
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / "g.gif"
         ff(["-i", _write(td, circling(2.0)), "-vf", "fps=15,scale=200:-1", str(p)])
@@ -513,11 +525,16 @@ def test_loops_end_to_end_through_the_real_converter_for_a_gif(tmp_path):
 
     async def go():
         await t.h.start()
+
+        async def spy(ctx):
+            notes.append(ctx.notes.get("clip"))
+        t.app.hooks.on("transform", spy, order=99)
         await t.send(t.msg(user=FRIEND, chat=FRIEND, animation={"file_id": "G1", "file_unique_id": "g1", "width": 200,
                                                                 "height": 200, "duration": 11, "mime_type": "image/gif"}))
         await t.drain()
 
     run(go())
+    assert notes[0].get("loop"), notes        # a loop WAS found and cut, so the mp4-bytes-under-.gif path really ran
     assert t.store.sticker_for_uid("m:g1") is not None
 
 
@@ -566,3 +583,73 @@ def test_end_to_end_the_sticker_really_starts_at_the_motion(tmp_path):
 def test_feature_disabled_means_no_command_and_no_hook(tmp_path):
     t = H(tmp_path, features=("clip",), features_disabled={"clip"})
     assert "clip" not in t.app.commands and t.app.hooks.fns["transform"] == []
+
+
+# --------------------------------------------------------------------------- live-check fallbacks, the "no" outcomes
+@pytest.mark.parametrize("libvpx", [True, False])
+def test_live_check_6_vp9_source_with_and_without_the_libvpx_decoder(tmp_path, monkeypatch, libvpx, analysed, seen):
+    """Yes: decoded with libvpx and composited. No: plain decode; the pick and the add still work."""
+    monkeypatch.setattr(media, "_VPX_DECODER", libvpx)
+    t = make(tmp_path)
+
+    async def go():
+        await t.h.start()
+        await dm_video(t, make_burst(10, ((5, 8),), fmt="webm"), duration=10)
+        await t.drain()
+
+    run(go())
+    assert len(analysed) == 1 and 4.4 <= seen[0][0] <= 5.6
+    assert analysed[0]["dec"] == (["-c:v", "libvpx-vp9"] if libvpx else []) and (analysed[0]["canvas"] is not None) == libvpx
+
+
+def test_live_check_6_without_libvpx_the_real_converter_still_makes_a_valid_sticker(tmp_path, monkeypatch):
+    monkeypatch.setattr(media, "_VPX_DECODER", False)
+    assert run(media.decoder_args(Path(_write(tmp_path, b"x")))) == []
+    out = run(media.to_video(make_burst(10, ((5, 8),), fmt="webm"), ".webm", start=5.0))
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "o.webm"
+        p.write_bytes(out)
+        assert 2.0 < run(media.probe(p))[0] <= 3.1 and len(out) <= 256 * 1024
+
+
+def test_live_check_1_a_file_that_cannot_be_downloaded_fails_cleanly(tmp_path, seen):
+    t = make(tmp_path)
+    reached = []
+
+    async def go():
+        await t.h.start()
+
+        async def spy(ctx):
+            reached.append(1)
+        t.app.hooks.on("transform", spy, order=99)
+        # /clip on a video whose bytes the bot cannot fetch (not in the fake file store)
+        await t.send(t.msg(user=FRIEND, chat=FRIEND, text="/clip 3", reply=t.msg(user=FRIEND, chat=FRIEND, **video("gone"))))
+        await t.drain()
+
+    run(go())
+    assert reached == [] and seen == [] and t.store.sticker_for_uid("m:gone") is None
+    assert any("Couldn't add" in x for x in t.bot.texts())
+
+
+def test_live_check_2_the_caption_form_may_not_work_but_the_reply_form_always_does(tmp_path, seen):
+    """If captions never arrive with their text intact, the sticker is still added from the automatic pick."""
+    t = make(tmp_path)
+
+    async def go():
+        await t.h.start()
+        await dm_video(t, make_burst(15, ((6, 9),)), caption=None)           # caption lost
+        await t.drain()
+
+    run(go())
+    assert 5.6 <= seen[0][0] <= 6.4
+
+
+def test_a_usage_text_in_a_dm_is_kept_not_scheduled_for_deletion(tmp_path):
+    t = make(tmp_path)
+
+    async def go():
+        await t.h.start()
+        await t.send(t.msg(user=FRIEND, chat=FRIEND, text="/clip 3"))
+        assert t.store.db.execute("SELECT COUNT(*) FROM autodelete").fetchone()[0] == 0
+    run(go())
+    assert any("Reply to a video" in x for x in t.bot.texts())
