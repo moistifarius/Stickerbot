@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>Sticker gallery</title>
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/lottie_light.min.js" defer></script>
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<section id="login" hidden>
+  <h1>Sticker gallery: sign in</h1>
+  <label>Password <input id="password" type="password" autocomplete="current-password"></label>
+  <button type="button" id="signin">Sign in</button>
+  <p id="loginerror" role="alert"></p>
+</section>
+<div id="app" hidden>
+<header>
+  <input id="q" type="search" placeholder="Search emoji, tag, pack, person" autocomplete="off">
+  <select id="pack" aria-label="Pack"><option value="">All packs</option></select>
+  <select id="format" aria-label="Kind">
+    <option value="">All kinds</option><option value="static">Static</option>
+    <option value="video">Video</option><option value="animated">Animated</option>
+  </select>
+  <select id="view" aria-label="View">
+    <option value="active">Stickers</option><option value="similar">Look-alikes</option>
+    <option value="removed" id="removedopt" hidden>Removed</option>
+  </select>
+  <span id="queue" role="status"></span>
+  <button type="button" id="activitybtn" hidden>Activity</button>
+  <button type="button" id="signout" hidden>Sign out</button>
+</header>
+<div id="bar" hidden>
+  <strong id="count"></strong>
+  <button type="button" data-op="retag">Retag</button>
+  <button type="button" data-op="move">Move</button>
+  <button type="button" data-op="delete">Delete</button>
+  <button type="button" data-op="restore">Restore</button>
+  <button type="button" id="clear">Clear selection</button>
+</div>
+<main id="grid" aria-label="Stickers"></main>
+<p id="empty" hidden>No stickers match.</p>
+<div id="sentinel"></div>
+</div>
+
+<dialog id="detail">
+  <div id="stage"></div>
+  <dl id="facts"></dl>
+  <form method="dialog"><button>Close</button></form>
+</dialog>
+
+<dialog id="edit">
+  <form id="editform" method="dialog">
+    <h2 id="edittitle"></h2>
+    <label id="emojirow"><span id="emojilabel">Emoji</span> <input name="emoji" autocomplete="off"></label>
+    <label id="tagsrow"><span id="tagslabel">Tags</span> <input name="tags" autocomplete="off"></label>
+    <label id="removerow">Tags to remove <input name="remove" autocomplete="off"></label>
+    <label id="packrow">Move to <select name="to_pack"></select></label>
+    <p id="editerror" role="alert"></p>
+    <button value="cancel" formnovalidate>Cancel</button>
+    <button value="ok" id="editok">Queue it</button>
+  </form>
+</dialog>
+
+<dialog id="activity">
+  <h2>Activity</h2>
+  <ul id="activitylist"></ul>
+  <form method="dialog"><button>Close</button></form>
+</dialog>
+<div id="toast" role="status" hidden><span id="toasttext"></span> <button type="button" id="toastundo" hidden>Undo</button></div>
+</body>
+</html>
