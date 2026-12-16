@@ -107,7 +107,7 @@ def split_variant(caption: str | None) -> tuple[str | None, str | None]:
 def apply_variant(job: dict, variant: str | None) -> bool:
     """Mark a photo/image job as `raw` (never cut) or `cut` (must be cut). The variant is part of the job key,
     so the uncut and the cut version of one photo are different stickers. False for anything else."""
-    if variant not in VARIANTS or job.get("kind") != "media" or job.get("media") not in ("photo", "image"):
+    if variant not in VARIANTS or job.get("kind") != "media" or job.get("media") not in ("photo", "image", "gif", "video"):
         return False
     mode, suffix = VARIANTS[variant]
     job["cutout"] = mode
@@ -131,6 +131,19 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
     hoover = Hoover(bot, cfg, store, clock=clock)
     app = App(cfg, store, bot, dp, hoover, clock)
     rebuilder = Rebuilder(hoover)
+
+    @dp.message.outer_middleware()
+    async def note_album(handler, msg: Message, data: dict):
+        try:
+            if msg.media_group_id and (msg.chat.id in app.groups() or
+                                       (msg.chat.type == "private" and app.can(uid(msg), "trusted"))):
+                job = media_job(msg)
+                if job:
+                    job["caption"] = None        # message text is not kept; its emoji is already in the job
+                    store.album_add(msg.chat.id, msg.media_group_id, msg.message_id, job)
+        except Exception:  # noqa: BLE001 - noting an album must never break handling
+            log.exception("album tracking failed")
+        return await handler(msg, data)
 
     core = app.router("commands", priority=10)
     intake = app.router("intake", priority=20)
@@ -206,18 +219,22 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
             body = "…" + body[-3900:]
         await app.respond(msg, f"<pre>{body}</pre>")
 
-    @app.command("bind", "Bind the friend group (send it in the group)", "owner")
+    @app.command("bind", "File stickers from this group (send it in the group)", "owner")
     async def bind_cmd(msg: Message) -> None:
         if msg.chat.type == "private":
-            await app.respond(msg, "Send /bind in the friend group.")
+            await app.respond(msg, "Send /bind in the group.")
             return
-        if not app.bind(msg.chat.id):
-            note = "GROUP_ID is set in the environment and wins; /bind changes nothing."
-            if cfg.group_id != msg.chat.id:
-                note += " (This is not that group.)"
-            await app.respond(msg, note)
-            return
-        await app.respond(msg, "Bound ✅ — stickers in that group are hoovered from now on.", output=False)
+        result = app.add_group(msg.chat.id)
+        text = {"main": "Bound â â stickers in this group are filed from now on.",
+                "extra": "Added â â stickers in this group are filed too.",
+                "already": "This group is already bound."}[result]
+        await app.respond(msg, text, output=False)
+
+    @app.command("unbind", "Stop filing from this extra group", "owner")
+    async def unbind_cmd(msg: Message) -> None:
+        ok = app.unbind(msg.chat.id)
+        await app.respond(msg, "Removed: nothing more is filed from this group." if ok
+                          else "This is not an extra group (the main group is set with GROUP_ID).")
 
     @app.command("rebuild", "Compact the fragmented packs (plan | start | status | cancel | keep | delete)", "owner")
     async def rebuild_cmd(msg: Message, command: CommandObject) -> None:
@@ -330,8 +347,15 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
             await app.respond(msg, "Reply to a sticker, photo, GIF or video with /steal.")
             return
         word = (command.args or "").split(None, 1)[0].lower() if (command.args or "").strip() else None
+        if src.media_group_id:
+            items = store.album(msg.chat.id, src.media_group_id)
+            if len(items) > 1:
+                await steal_album(msg, items, word)
+                return
+            await app.respond(msg, "I only saw one item of that album (it was posted before I could "
+                                   "track albums), so I'm taking just this one.")
         if word in VARIANTS and not apply_variant(job, word):
-            await app.respond(msg, "raw and cut only work on photos and image files.")
+            await app.respond(msg, "raw and cut only work on photos, GIFs and videos.")
             return
         if store.is_seen(job["uid"]):
             await app.respond(msg, "Already got that one 👌", output=False)
@@ -344,6 +368,27 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
                                    send_result=True, reply_to=msg.message_id, force=True,
                                    msg_date=msg.date.timestamp() if msg.date else None))
         await app.react(msg.chat.id, msg.message_id, "👀")
+
+    async def steal_album(msg: Message, items: list[dict], word: str | None) -> None:
+        todo = []
+        for job in items:
+            if word in VARIANTS:
+                apply_variant(job, word)
+            if not store.is_seen(job["uid"]):
+                todo.append(job)
+        if not todo:
+            await app.respond(msg, f"Already got all {len(items)} from that album ð", output=False)
+            return
+        reason = await hoover.admit(with_origin(dict(todo[0]), msg, "steal"), msg)
+        if reason:
+            log.info("steal refused: %s", reason)
+            return
+        batch = hoover.start_batch(msg.chat.id, "Album", len(todo))
+        for job in todo:
+            job = with_origin(job, msg, "steal", force=True, batch=batch)
+            job["message_id"] = None
+            hoover.enqueue(job)
+        await app.react(msg.chat.id, msg.message_id, "ð")
 
     @app.command("grab", "Hoover a whole pack (reply to a sticker, or give a pack link)", "trusted")
     async def grab_cmd(msg: Message, command: CommandObject) -> None:
@@ -435,7 +480,7 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
     @fallback.my_chat_member()
     async def on_my_chat_member(ev: ChatMemberUpdated) -> None:
         log.info("my_chat_member: chat type %s -> %s", ev.chat.type, ev.new_chat_member.status)
-        if ev.chat.id == app.group_id() and ev.new_chat_member.status in ("left", "kicked"):
+        if ev.chat.id in app.groups() and ev.new_chat_member.status in ("left", "kicked"):
             await app.alert("Removed from the friend group", "Nothing can be hoovered until I am added back.",
                             key="removed-from-group")
 

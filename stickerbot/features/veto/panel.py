@@ -52,31 +52,39 @@ class Panel:
     def _kb(self, open_: list[Offer]) -> InlineKeyboardMarkup:
         return keyboard(open_, self.per_row, self.style)
 
+    def _key(self, chat: int) -> str:
+        return "panel" if chat == self.app.group_id() else f"panel:{chat}"
+
     async def render(self, *, first_only: bool = False) -> None:
+        """One panel per bound group that has open offers."""
         async with self._lock:
-            now = self.app.clock.now()
             open_ = self.offers.open()
-            panel = self.kv.get("panel")
-            if panel is None:
-                if open_ and now >= self._hold_until:
-                    await self._send(open_)
-                return
-            if first_only:
-                return
-            if not open_:
-                await self._delete(panel)
-                return
-            shown = list(panel.get("shown", []))
-            new = [o for o in open_ if o.id not in shown]
-            stale = self.offers.stale_in(shown)
-            if not new and not stale:
-                return
-            if now < self._hold_until:
-                return
-            if new and now - panel["sent_at"] >= self.panel_seconds:
-                await self._repost(panel, open_)
-                return
-            await self._edit(panel, open_)
+            for chat in sorted(self.app.groups() | {o.chat_id for o in open_}):
+                await self._render_chat(chat, [o for o in open_ if o.chat_id == chat], first_only)
+
+    async def _render_chat(self, chat: int, open_: list[Offer], first_only: bool) -> None:
+        now = self.app.clock.now()
+        panel = self.kv.get(self._key(chat))
+        if panel is None:
+            if open_ and now >= self._hold_until:
+                await self._send(chat, open_)
+            return
+        if first_only:
+            return
+        if not open_:
+            await self._delete(panel)
+            return
+        shown = list(panel.get("shown", []))
+        new = [o for o in open_ if o.id not in shown]
+        stale = self.offers.stale_in(shown)
+        if not new and not stale:
+            return
+        if now < self._hold_until:
+            return
+        if new and now - panel["sent_at"] >= self.panel_seconds:
+            await self._repost(panel, open_)
+            return
+        await self._edit(panel, open_)
 
     # ---- primitives
     async def _call(self, make):
@@ -93,9 +101,8 @@ class Panel:
             log.warning("veto panel call failed: %s", redact(str(e)))
             return None, e
 
-    async def _send(self, open_: list[Offer]) -> bool:
+    async def _send(self, chat: int, open_: list[Offer]) -> bool:
         app, now = self.app, self.app.clock.now()
-        chat = app.group_id()
         rp = ReplyParameters(message_id=open_[-1].message_id, allow_sending_without_reply=True) if self.reply else None
         m, err = await self._call(lambda: app.bot.send_message(
             chat, html.escape(self.text), disable_notification=True, reply_parameters=rp,
@@ -107,7 +114,7 @@ class Panel:
             return False
         ids = [o.id for o in open_]
         with app.store.tx():
-            self.kv.put("panel", {"chat_id": chat, "message_id": mid, "sent_at": now, "shown": ids})
+            self.kv.put(self._key(chat), {"chat_id": chat, "message_id": mid, "sent_at": now, "shown": ids})
             self.offers.mark_shown(ids)
             app.store.schedule_delete(chat, mid, self.ttl)      # safety net if we never delete it ourselves
         await app.resolve("veto-unseen")
@@ -121,23 +128,23 @@ class Panel:
         if err is None or (isinstance(err, TelegramBadRequest) and errors.is_not_modified(msg)):
             ids = [o.id for o in open_]
             with app.store.tx():
-                self.kv.put("panel", {**panel, "shown": ids})
+                self.kv.put(self._key(panel["chat_id"]), {**panel, "shown": ids})
                 self.offers.mark_shown(ids)
             await app.resolve("veto-unseen")
         elif isinstance(err, TelegramBadRequest) and is_gone(msg):
-            self.kv.delete("panel")
+            self.kv.delete(self._key(panel["chat_id"]))
             app.store.clear_delete(panel["chat_id"], panel["message_id"])
             if self.app.clock.now() >= self._hold_until:
-                await self._send(open_)
+                await self._send(panel["chat_id"], open_)
         # anything else: unknown, change nothing, the next tick tries again
 
     async def _repost(self, panel: dict, open_: list[Offer]) -> None:
-        if await self._send(open_):
+        if await self._send(panel["chat_id"], open_):
             await self._drop_message(panel)
 
     async def _delete(self, panel: dict) -> None:
         await self._drop_message(panel)
-        self.kv.delete("panel")
+        self.kv.delete(self._key(panel["chat_id"]))
 
     async def _drop_message(self, panel: dict) -> None:
         app = self.app

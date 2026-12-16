@@ -103,7 +103,17 @@ class FakeComfy:
         pid = body["prompt_id"]
         if self.mode == "slow":
             return web.json_response({"prompt_id": pid})
-        ref = body["prompt"]["1"]["inputs"]["image"].split(" [")[0]
+        inputs = body["prompt"]["1"]["inputs"]
+        if "file" in inputs:                                  # a clip: one result picture per frame
+            assert self.files[inputs["file"].split(" [")[0]][4:8] == b"ftyp"
+            names = [f"ComfyUI_temp_v{i}_{uuid.uuid4().hex[:6]}_.png" for i in range(4)]
+            share = {"mask_none": "none", "mask_all": "all"}.get(self.mode, "mid")
+            for n in names:
+                self.files[n] = subject_png((64, 48), share)
+            self.history[pid] = {"status": {"status_str": "success"}, "outputs": {"6": {"images": [
+                {"filename": n, "subfolder": "", "type": "temp"} for n in names]}}}
+            return web.json_response({"prompt_id": pid})
+        ref = inputs["image"].split(" [")[0]
         size = Image.open(io.BytesIO(self.files[ref])).size
         if self.mode == "job_error":
             self.history[pid] = {"status": {"status_str": "error", "messages": []}, "outputs": {}}

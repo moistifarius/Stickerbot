@@ -55,7 +55,7 @@ def setup(app) -> None:
     # ------------------------------------------------------------------ hooks
     async def on_added(row, ctx) -> None:
         chat = ctx.chat_id
-        if chat is None or chat != app.group_id() or ctx.message_id is None:
+        if chat is None or chat not in app.groups() or ctx.message_id is None:
             return
         if ctx.late or ctx.origin not in ORIGINS:
             return
@@ -100,8 +100,7 @@ def setup(app) -> None:
             m = re.fullmatch(r"v:([0-9]{1,18})", query.data or "")
             msg = query.message
             chat = msg.chat.id if msg is not None else None
-            group = app.group_id()
-            if m and chat is not None and group is not None and chat == group:
+            if m and chat is not None and chat in app.groups():
                 uid = query.from_user.id
                 limited = limit > 0 and not app.can(uid, "trusted")
                 result, offer = offers.claim(int(m[1]), chat, uid, limited)

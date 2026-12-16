@@ -130,6 +130,31 @@ class App:
             return None
         return self.store.get("group_migrated", {}).get(str(base), base)
 
+    def groups(self) -> set[int]:
+        """Every group stickers are filed from: the main group plus the ones added with further /bind calls."""
+        main = self.group_id()
+        if main is None:
+            return set()
+        return {main, *self.store.get("extra_groups", [])}
+
+    def add_group(self, chat_id: int) -> str:
+        """Owner's /bind: the first group is the main one, later ones are extra filing groups."""
+        if self.group_id() is None:
+            self.bind(chat_id)
+            return "main"
+        if chat_id in self.groups():
+            return "already"
+        self.store.put("extra_groups", [*self.store.get("extra_groups", []), chat_id])
+        return "extra"
+
+    def unbind(self, chat_id: int) -> bool:
+        """Remove an extra filing group. The main group is changed with GROUP_ID, not here."""
+        extra = self.store.get("extra_groups", [])
+        if chat_id not in extra:
+            return False
+        self.store.put("extra_groups", [c for c in extra if c != chat_id])
+        return True
+
     def bind(self, chat_id: int) -> bool:
         """Owner's /bind. False when GROUP_ID is set in the environment (it wins)."""
         if self.cfg.group_id is not None:
@@ -141,6 +166,10 @@ class App:
 
     def migrate(self, old: int, new: int) -> None:
         """A basic group became a supergroup: the chat id changed."""
+        extra = self.store.get("extra_groups", [])
+        if old in extra:
+            self.store.put("extra_groups", [new if c == old else c for c in extra])
+            return
         if old == self.group_id():
             mig = self.store.get("group_migrated", {})
             base = self.cfg.group_id if self.cfg.group_id is not None else self.store.get("group_id")
@@ -181,7 +210,7 @@ class App:
         if origin == "hoover" and not self.cfg.hoover_groups:
             return "group hoovering is off"
         bound = self.group_id()
-        if chat == bound:
+        if chat in self.groups():
             return None
         if user == self.cfg.owner_id and origin != "hoover" and bound is not None:
             return None   # the owner may /steal from another group
@@ -525,7 +554,7 @@ class App:
         if msg.chat.type == "private":
             if role == "anyone":
                 return  # strangers get nothing in DM
-        elif role != "owner" and (self.group_id() is None or msg.chat.id != self.group_id()):
+        elif role != "owner" and msg.chat.id not in self.groups():
             return      # unbound or foreign group: only the owner (so /bind can work)
         if RANK[role] < RANK[spec.role]:
             log.debug("denied /%s for role %s", spec.name, role)
@@ -577,14 +606,14 @@ class _Tracker:
         app = self.app
         msg = upd.message
         if msg is not None:
-            bound = app.group_id()
+            groups = app.groups()
             if msg.chat.type == "private":
                 self._user(msg.from_user)
                 return
-            if msg.migrate_to_chat_id and msg.chat.id == bound:
+            if msg.migrate_to_chat_id and msg.chat.id in groups:
                 app.migrate(msg.chat.id, msg.migrate_to_chat_id)
                 return
-            if bound is None or msg.chat.id != bound:
+            if msg.chat.id not in groups:
                 return
             for u in msg.new_chat_members or []:
                 if not u.is_bot:
@@ -606,7 +635,7 @@ class _Tracker:
         elif upd.callback_query is not None:
             cq = upd.callback_query
             self._user(cq.from_user)
-            if cq.message is not None and cq.message.chat.id == app.group_id() and not cq.from_user.is_bot:
+            if cq.message is not None and cq.message.chat.id in app.groups() and not cq.from_user.is_bot:
                 app.members.touch(cq.from_user.id, True, "callback")
         elif upd.inline_query is not None:
             self._user(upd.inline_query.from_user)

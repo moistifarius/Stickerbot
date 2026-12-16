@@ -24,6 +24,7 @@ TIMEOUTS = {"probe": 5.0, "queue": 3.0, "upload": 15.0, "prompt": 15.0, "history
 CLEAN_BUDGET = 15.0
 MAX_RESULT_BYTES = 16 * 1024 * 1024
 MAX_JSON_BYTES = 4 * 1024 * 1024
+MAX_FRAMES = 40
 NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 
 # 1x1 transparent PNG: ComfyUI has no endpoint that deletes temp files, so ours are overwritten with this.
@@ -67,6 +68,15 @@ class Ticket:
     @property
     def upload_name(self) -> str:
         return f"sb_{self.id}.png"
+
+
+def build_video_workflow(video_ref: str, model: str) -> dict:
+    """The same graph fed with every frame of an uploaded clip as one image batch."""
+    g = build_workflow(video_ref, model)
+    g["1"] = {"class_type": "LoadVideo", "inputs": {"file": video_ref}}
+    g["7"] = {"class_type": "GetVideoComponents", "inputs": {"video": ["1", 0]}}
+    g["3"]["inputs"]["image"] = g["5"]["inputs"]["image"] = ["7", 0]
+    return g
 
 
 def build_workflow(image_ref: str, model: str) -> dict:
@@ -134,27 +144,41 @@ class Comfy:
             raise Uncut("failed", "queue-shape")
         return run, pend
 
-    async def _upload(self, data: bytes, name: str) -> dict:
+    async def _upload(self, data: bytes, name: str, mime: str = "image/png") -> dict:
         form = aiohttp.FormData()
-        form.add_field("image", data, filename=name, content_type="image/png")
+        form.add_field("image", data, filename=name, content_type=mime)
         form.add_field("type", "temp")
         form.add_field("overwrite", "true")
         return await self._req("POST", "/upload/image", "upload", data=form)
 
     async def cut(self, png: bytes, t: Ticket, *, budget: float, opened: Callable[[], None]) -> bytes:
         """RGBA PNG bytes of the cut-out, or Uncut. Whatever it leaves behind is listed in `t.files`."""
+        names = await self._submit(png, t.upload_name, "image/png", build_workflow, t, budget=budget, opened=opened)
+        return await self._fetch(names[0], t)
+
+    async def cut_video(self, mp4: bytes, t: Ticket, *, budget: float, opened: Callable[[], None]) -> list[bytes]:
+        """One RGBA PNG per frame of a short clip, in order, from a single batched prompt."""
+        name = f"sb_{t.id}.mp4"
+        t.files = [name]
+        names = await self._submit(mp4, name, "video/mp4", build_video_workflow, t, budget=budget, opened=opened)
+        t.files += names[1:]      # listed before fetching, so a failed download still gets them scrubbed
+        return [await self._fetch(n, t) for n in names]
+
+    async def _submit(self, data: bytes, upload_name: str, mime: str, workflow, t: Ticket, *, budget: float,
+                      opened: Callable[[], None]) -> list[str]:
+        """Upload, run the graph, wait; returns the names of the result files (all of them ours to scrub)."""
         deadline = time.monotonic() + budget
         run, pend = await self.queue()
         if run or pend:
             raise Uncut("busy", "preflight")
         opened()                                          # the caller records `t` BEFORE anything is uploaded
-        st, body = await self._upload(png, t.upload_name)
+        st, body = await self._upload(data, upload_name, mime)
         if st != 200:
             raise Uncut("failed", f"upload-{st}")
         name = self._json(body).get("name")
-        if name != t.upload_name:                         # never use a name that is not ours
+        if name != upload_name:                           # never use a name that is not ours
             raise Uncut("failed", "upload-name")
-        payload = {"prompt": build_workflow(f"{name} [temp]", self.model), "prompt_id": t.id, "client_id": CLIENT_ID}
+        payload = {"prompt": workflow(f"{name} [temp]", self.model), "prompt_id": t.id, "client_id": CLIENT_ID}
         st, body = await self._req("POST", "/prompt", "prompt", json=payload)
         if st != 200:
             raise Uncut("model" if self._model_complaint(body) else "failed", f"prompt-{st}")
@@ -174,12 +198,22 @@ class Comfy:
         if status.get("status_str") != "success":
             raise Uncut("failed", "job-error")
         imgs = ((entry.get("outputs") or {}).get(OUTPUT_NODE) or {}).get("images") or []
-        img = imgs[0] if imgs and isinstance(imgs[0], dict) else {}
-        fname = img.get("filename")
-        if not (isinstance(fname, str) and NAME_RE.match(fname) and img.get("type") == "temp"
-                and img.get("subfolder", "") == ""):
+        names = []
+        for img in imgs[:MAX_FRAMES]:
+            img = img if isinstance(img, dict) else {}
+            fname = img.get("filename")
+            if not (isinstance(fname, str) and NAME_RE.match(fname) and img.get("type") == "temp"
+                    and img.get("subfolder", "") == ""):
+                raise Uncut("failed", "output-name")
+            names.append(fname)
+        if not names:
             raise Uncut("failed", "output-name")
-        t.files.append(fname)
+        t.files.append(names[0])
+        return names
+
+    async def _fetch(self, fname: str, t: Ticket) -> bytes:
+        if fname not in t.files:
+            t.files.append(fname)
         st, data = await self._req("GET", "/view", "view",
                                    params={"filename": fname, "subfolder": "", "type": "temp"})
         if st != 200 or not data:

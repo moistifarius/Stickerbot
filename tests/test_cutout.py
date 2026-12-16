@@ -1,6 +1,9 @@
 """Dispatcher-level tests of the cutout feature against a fake ComfyUI."""
 import io
 import logging
+import subprocess
+import tempfile
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -341,3 +344,56 @@ def test_clean_budget_and_margin_stay_below_the_hook_limit():
         assert cut_mod.Cutout._clean_budget(loop, loop.time() - 200) >= 1.0
     finally:
         loop.close()
+
+
+# ------------------------------------------------------------------- GIFs and videos
+def clip_mp4(seconds=1.0):
+    with tempfile.TemporaryDirectory() as td:
+        out = f"{td}/c.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=12",
+                        "-t", str(seconds), "-pix_fmt", "yuv420p", out], check=True)
+        return Path(out).read_bytes()
+
+
+def animation(uid):
+    return {"animation": {"file_id": "F_" + uid, "file_unique_id": uid, "width": 160, "height": 120, "duration": 1,
+                          "mime_type": "video/mp4"}}
+
+
+def test_gif_in_dm_is_cut_and_stays_transparent(tmp_path):
+    async def go():
+        async with Rig(tmp_path) as rig:
+            rig.t.fake.files["F_g1"] = clip_mp4()
+            await rig.t.send(rig.t.msg(user=FRIEND, chat=FRIEND, **animation("g1")))
+            await rig.t.drain()
+            r = rig.row("m:g1")
+            webm = tmp_path / "out.webm"
+            webm.write_bytes((tmp_path / "archive" / r["archive"]).read_bytes())
+            png = tmp_path / "f.png"
+            subprocess.run(["ffmpeg", "-v", "error", "-c:v", "libvpx-vp9", "-i", str(webm), "-frames:v", "1",
+                            "-pix_fmt", "rgba", str(png)], check=True)
+            a = Image.open(png).getchannel("A")
+            assert a.getpixel((1, 1)) == 0 and a.getpixel((a.width // 2, a.height // 2)) == 255
+            assert rig.fake.prompts[0]["prompt"]["1"]["class_type"] == "LoadVideo"
+            assert all(v == comfy.BLANK_PNG for v in rig.fake.files.values())       # every temp file scrubbed
+    run(go())
+
+
+def test_gif_captioned_raw_is_not_sent_to_the_image_server(tmp_path):
+    async def go():
+        async with Rig(tmp_path) as rig:
+            rig.t.fake.files["F_g2"] = clip_mp4()
+            await rig.t.send(rig.t.msg(user=FRIEND, chat=FRIEND, caption="raw", **animation("g2")))
+            await rig.t.drain()
+            assert rig.row("m:g2#cut=0") is not None and not rig.fake.prompts
+    run(go())
+
+
+def test_gif_goes_in_uncut_when_no_subject_is_found(tmp_path):
+    async def go():
+        async with Rig(tmp_path, mode="mask_all") as rig:
+            rig.t.fake.files["F_g3"] = clip_mp4()
+            await rig.t.send(rig.t.msg(user=FRIEND, chat=FRIEND, **animation("g3")))
+            await rig.t.drain()
+            assert rig.row("m:g3") is not None and rig.c.counts["uncut:mask"] == 1
+    run(go())

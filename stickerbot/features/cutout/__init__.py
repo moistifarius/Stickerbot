@@ -14,7 +14,7 @@ import urllib.parse
 import aiohttp
 
 from ...errors import HookAbort
-from . import image
+from . import image, video
 from .comfy import MODEL_DEFAULT, NAME_RE, Comfy, Ticket, Uncut
 
 log = logging.getLogger("stickerbot")
@@ -27,13 +27,15 @@ CLEAN_RESERVE = 15.0    # the hard deadline of the cut ends this long before the
 CLEAN_MAX = 10.0
 MIN_BUDGET = 10
 HOOK_LIMIT = 120.0      # hooks.DEFAULT_TIMEOUTS["transform"]
+VIDEO_HOOK_LIMIT = 300.0    # a clip is up to 30 frames through the model, one after another
+VIDEO_BUDGET = 240.0
 
 WHY = {
     "busy": "the image server is busy", "down": "the image server is not reachable",
     "timeout": "the image server took too long", "failed": "the image server reported an error",
     "model": "the image server reported an error", "hold": "the image server reported an error",
     "unset": "background removal is not set up", "mask": "no clear subject was found",
-    "big": "the picture is too large", "media": "only photos and image files can be cut out",
+    "big": "the picture is too large", "media": "only photos, GIFs and videos can be cut out",
     "input": "the picture could not be read", "manual": "background removal is not set up",
 }
 HINT_REASONS = {"busy", "down", "timeout", "failed", "model", "hold"}   # the server side: H1 applies
@@ -152,6 +154,8 @@ class Cutout:
                 await self.comfy.cleanup(old, budget=10.0)
             state.pop("cutout_open", None)
             self.app.save_job(job)
+        if ctx.job.get("media") in ("gif", "video") and ctx.fmt == "video":
+            return await self.video_transform(ctx, skip, started)
         if ctx.job.get("media") not in ("photo", "image") or ctx.fmt != "static":
             return skip(None, "media")
         if job.get("cutout") == "off":
@@ -201,6 +205,61 @@ class Cutout:
         ctx.notes["cutout"] = note
         await self._book(note, reason)
         log.info("cutout job=%s %s", job.get("_id"), note)
+        if force and note != "cut":
+            raise HookAbort(self._refusal(reason))
+
+    async def video_transform(self, ctx, skip, started: float) -> None:
+        """The same rules as for photos, on the frames of a GIF or video."""
+        loop = asyncio.get_running_loop()
+        job, state = ctx.job, ctx.job["_state"]
+        force = job.get("cutout") == "force"
+        if job.get("cutout") == "off":
+            ctx.notes["cutout"] = "raw"
+            return
+        if self.comfy is None:
+            return skip("uncut:unset", "unset")
+        if not force and not self.auto:
+            return skip("uncut:manual", "manual")
+        if not force and self.app.clock.now() < self.hold_until:
+            return skip("uncut:hold", "hold")
+        t, t0 = Ticket.new(self.app.rng), self.app.clock.now()
+
+        def opened() -> None:
+            state["cutout_open"] = t.as_state()
+            self.app.save_job(job)
+
+        async def run() -> bytes:
+            mp4 = await video.prepare(ctx.data, job.get("suffix") or ".mp4", ctx.clip_start)
+            frames = await self.comfy.cut_video(mp4, t, budget=VIDEO_BUDGET - 30.0, opened=opened)
+            return await video.assemble(frames, asyncio.to_thread)
+
+        note, out, reason = "cut", None, ""
+        try:
+            out = await asyncio.wait_for(run(), max(1.0, VIDEO_BUDGET - (loop.time() - started)))
+        except Uncut as e:
+            note, reason = "uncut:" + e.reason, e.reason
+            log.info("cutout job=%s %s (%s)", job.get("_id"), note, e.detail)
+        except asyncio.TimeoutError:
+            note, reason = "uncut:timeout", "timeout"
+        except video.HasAlpha:
+            return skip("uncut:alpha", "alpha")
+        except image.Unreadable:
+            return skip(None, "input")
+        except image.UselessMask:
+            note, reason = "uncut:mask", "mask"
+        except image.BadResult:
+            note, reason = "uncut:failed", "failed"
+        finally:
+            if "cutout_open" in state and await self.comfy.cleanup(t, budget=CLEAN_MAX):
+                state.pop("cutout_open", None)
+                self.app.save_job(job)
+        if note == "cut":
+            ctx.data = out
+            ctx.clip_start = None       # the window is already applied; applying it again would cut twice
+            self.last_seconds = self.app.clock.now() - t0
+        ctx.notes["cutout"] = note
+        await self._book(note, reason)
+        log.info("cutout job=%s %s (video)", job.get("_id"), note)
         if force and note != "cut":
             raise HookAbort(self._refusal(reason))
 
@@ -263,7 +322,7 @@ class Cutout:
 
 def setup(app) -> None:
     c = Cutout(app)
-    app.hooks.on("transform", c.transform, order=20, owner="cutout")
+    app.hooks.on("transform", c.transform, order=20, owner="cutout", timeout=VIDEO_HOOK_LIMIT)
     app.hooks.on("added", c.added, owner="cutout")
     app.hooks.on("outcome", c.outcome, owner="cutout")
     app.hooks.on("startup", c.startup, owner="cutout")

@@ -53,7 +53,7 @@ def test_other_group_ignored_and_dm_strangers_ignored(tmp_path):
     assert not any("Packs" in x or "No packs" in x for x in t.bot.texts() if x)
 
 
-def test_env_group_wins_over_bind(tmp_path):
+def test_env_group_stays_the_main_group_and_bind_elsewhere_only_adds(tmp_path):
     t = H(tmp_path, group=GROUP)
 
     async def go():
@@ -62,7 +62,7 @@ def test_env_group_wins_over_bind(tmp_path):
 
     run(go())
     assert t.app.group_id() == GROUP and t.store.get("group_id") is None
-    assert any("wins" in x for x in t.bot.texts())
+    assert t.app.groups() == {GROUP, -777}
 
 
 def test_group_migration_is_followed(tmp_path):

@@ -42,7 +42,7 @@ def make_webm(tmp_path, colour="red", w=64, h=64, frames=6, crf=30) -> bytes | N
         return None
     out = tmp_path / f"{colour}{w}{crf}.webm"
     cmd = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
-           f"color=c={colour}@0.8:s={w}x{h}:r=6:d={frames / 6},format=yuva420p,drawbox=x=t*20:y=10:w=20:h=20:c=blue:t=fill",
+           f"color=c={colour}@0.8:s={w}x{h}:r=6:d={frames / 6},format=yuva420p,drawbox=x=min(max(t*20\\,0)\\,40):y=10:w=20:h=20:c=blue:t=fill",
            "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-crf", str(crf), "-b:v", "0", str(out)]
     p = subprocess.run(cmd, capture_output=True)
     return out.read_bytes() if p.returncode == 0 and out.exists() else None

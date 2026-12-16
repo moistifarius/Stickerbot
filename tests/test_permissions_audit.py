@@ -23,7 +23,7 @@ EXPECTED_ROLES = {
     "steal": "trusted", "grab": "trusted", "ignore": "trusted", "unignore": "trusted", "ignored": "trusted",
     "pause": "trusted", "resume": "trusted", "cover": "trusted", "export": "trusted", "emoji": "trusted",
     "text": "trusted", "clip": "trusted",
-    "status": "owner", "logs": "owner", "bind": "owner", "rebuild": "owner", "undo": "owner", "remove": "owner",
+    "status": "owner", "logs": "owner", "bind": "owner", "unbind": "owner", "rebuild": "owner", "undo": "owner", "remove": "owner",
     "removed": "owner", "restore": "owner", "reindex": "owner", "lookalikes": "owner", "alerts": "owner",
 }
 

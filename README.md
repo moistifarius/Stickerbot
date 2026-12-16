@@ -11,7 +11,7 @@ videos into stickers, and grab whole packs.
 | **Hoover** | Any sticker in a group the bot is in (or sent to it in DM) goes into the current pack. Static, animated and video stickers share packs (Telegram allows mixed sets of up to 120). When a pack is full, a new one is created and its link posted. |
 | **Feedback** | 👍 added · 👌 already had (DM only, to keep groups quiet) · 👎 failed (in DM you also get the reason) |
 | **Make stickers** | Trusted users can DM a photo, image file, GIF or short video. Images are scaled so the long side is 512 px. Video is converted to VP9 WEBM: no audio, 512 px, ≤30 fps, ≤3 s (clips up to ~9 s are sped up, longer ones trimmed), ≤256 KB. An emoji at the start of the caption sets the sticker's emoji. |
-| `/steal` | Reply to a photo, GIF, video or sticker in a group to add it. |
+| `/steal` | Reply to a photo, GIF, video or sticker in a group to add it. On a photo in an album it takes the whole album (albums posted since the bot started tracking them). |
 | `/grab` | Reply to a sticker (or `/grab https://t.me/addstickers/NAME`) to hoover the whole pack. Reports a summary when finished. |
 | `/packs` | Lists our packs with counts. |
 | Owner | `/undo` removes the last added sticker, `/remove` (as a reply) removes that sticker from our pack, `/status`, `/logs [n]`. |
@@ -60,7 +60,7 @@ logic, and real ffmpeg and Pillow for the media conversion.
 
 ## v2.2 foundation
 
-- **Group binding (fail-closed):** set `GROUP_ID` (or send `/bind` in the group as the owner). Until then nothing is hoovered from groups. DMs are served to the owner, `ALLOWED_USERS` and people seen in the group.
+- **Group binding (fail-closed):** set `GROUP_ID` (or send `/bind` in the group as the owner). `/bind` in further groups files their stickers too; `/unbind` removes one of those. Until then nothing is hoovered from groups. DMs are served to the owner, `ALLOWED_USERS` and people seen in the group.
 - **Roles:** owner, trusted (`ALLOWED_USERS`, or all members with `TRUST_MEMBERS=1`), member (seen in the group), anyone. Commands are role-checked before they run; `/help` lists what your role can use.
 - **Catalogue and archive:** every sticker in our packs is a database row (provenance, emoji, usage count). Every add downloads the original once and archives it (`ARCHIVE_DIR`); existing stickers are imported at start-up and archived slowly in the background.
 - **Lasting removal:** `/undo` and `/remove` keep the row and block the sticker (reaction 🙈) until `/steal` or `/restore <n>`; `/removed` lists them. A pack's last sticker is never deleted on Telegram until the pack gets another one.
@@ -96,7 +96,7 @@ Roles: **owner**, **trusted** (`ALLOWED_USERS`, or all members with `TRUST_MEMBE
 | anyone | `/help`, `/packs` |
 | member | `/quote`, `/bestof`, inline search, the veto button |
 | trusted | `/steal`, `/grab`, `/text`, `/clip`, `/emoji`, `/cover`, `/export`, `/ignore`, `/unignore`, `/ignored`, `/pause`, `/resume` |
-| owner | `/bind`, `/status`, `/logs`, `/undo`, `/remove`, `/removed`, `/restore`, `/rebuild`, `/reindex`, `/lookalikes`, `/alerts` |
+| owner | `/bind`, `/unbind`, `/status`, `/logs`, `/undo`, `/remove`, `/removed`, `/restore`, `/rebuild`, `/reindex`, `/lookalikes`, `/alerts` |
 
 The exact role of each command is in the registry (`app.command(name, desc, role)`); a test walks every command with a lower role.
 

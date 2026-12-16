@@ -50,6 +50,12 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS frozen (name TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS album_items (
+    chat_id INTEGER NOT NULL, group_id TEXT NOT NULL, message_id INTEGER NOT NULL,
+    job TEXT NOT NULL, ts REAL NOT NULL,
+    PRIMARY KEY (chat_id, message_id)
+);
+CREATE INDEX IF NOT EXISTS album_items_group ON album_items (chat_id, group_id);
 CREATE TABLE IF NOT EXISTS rebuild_items (
     uid TEXT PRIMARY KEY, src_pack TEXT NOT NULL, pos INTEGER NOT NULL,
     done INTEGER NOT NULL DEFAULT 0, new_pack TEXT
@@ -243,7 +249,7 @@ class Store:
 
     # Prefixes of keys the core keeps in `kv`; features get their own through `app.kv(prefix)`.
     RESERVED_KV = frozenset({"listing", "batch", "inflight", "legacy", "legacy_packs", "legacy_imported",
-                             "group_id", "group_migrated", "rebuild", "backfill_failed", "core", "kind"})
+                             "group_id", "group_migrated", "extra_groups", "rebuild", "backfill_failed", "core", "kind"})
 
     # -- kv -----------------------------------------------------------------
     def get(self, key: str, default: Any = None) -> Any:
@@ -542,6 +548,20 @@ class Store:
 
     def clear_delete(self, chat_id: int, message_id: int) -> None:
         self.db.execute("DELETE FROM autodelete WHERE chat_id=? AND message_id=?", (chat_id, message_id))
+
+    # -- albums: Telegram offers no way to ask for an album's other items, so each one is noted on arrival ------
+    ALBUM_KEEP_S = 90 * 86400
+
+    def album_add(self, chat_id: int, group_id: str, message_id: int, job: dict) -> None:
+        now = self.now()
+        self.db.execute("INSERT OR REPLACE INTO album_items(chat_id,group_id,message_id,job,ts) VALUES(?,?,?,?,?)",
+                        (chat_id, group_id, message_id, json.dumps(job), now))
+        self.db.execute("DELETE FROM album_items WHERE ts<?", (now - self.ALBUM_KEEP_S,))
+
+    def album(self, chat_id: int, group_id: str) -> list[dict]:
+        rows = self.db.execute("SELECT job FROM album_items WHERE chat_id=? AND group_id=? ORDER BY message_id",
+                               (chat_id, group_id))
+        return [json.loads(r["job"]) for r in rows]
 
 
 _DDL_CREATE = re.compile(

@@ -13,7 +13,10 @@ instance, which removes the background. The sticker is the subject only, cropped
   (in a DM, else a silent reply that deletes itself).
 * In a DM, a caption that starts with the word `raw` or `cut` does the same as the `/steal` forms; the word
   is removed from the caption.
-* GIFs, videos and stickers are never cut. `/steal raw` / `/steal cut` on them is refused.
+* GIFs and videos are cut the same way (`raw` keeps the background): the 3 s window that becomes the sticker is
+  sent at 10 fps, so up to 30 frames go through the model. That takes about 60-90 s on an older GPU, and other adds
+  wait behind it. If no clear subject is found, or anything fails, the clip is added uncut.
+* Stickers are never cut. `/steal raw` / `/steal cut` on them is refused.
 
 When ComfyUI is not set, down, busy, too slow, fails, or returns a useless mask (almost nothing or almost
 everything kept), the photo is added uncut. If that was because of the server side, the sender gets one DM:
