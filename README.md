@@ -80,6 +80,7 @@ and live-only facts in `docs/live-checks/`. Any of them can be switched off with
 - **Veto button** (`veto`): anyone in the group can undo an add with one tap for about a minute.
 - **Ignore lists, pause, troll cap** (`ignore`, `trolls`): `/ignore`, `/unignore`, `/ignored`, `/pause`, `/resume`; teasing lines are off until `TROLL_USER_ID` and `TROLL_NAME` are set, and capped per day.
 - **Quote stickers and captions** (`quote`): `/quote` on a message makes a sticker with the sender's name and avatar; `/text` adds a caption to a photo.
+- **Plain words** (`talk`): "@bot make those photos I just sent into stickers". Needs `ANTHROPIC_API_KEY`; see docs/features/talk.md.
 - **Background removal** (`cutout`): photos are cut out by a ComfyUI GPU box (`COMFYUI_URL`). If it is down the photo is added uncut.
 - **Smarter clips** (`clip`): picks the best 3 seconds of a video; `/clip 4.5` chooses the start.
 - **Custom emoji** (`emoji`): `/emoji` makes a 100x100 custom emoji copy of a sticker.

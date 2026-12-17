@@ -93,6 +93,7 @@ class App:
         self.catalog = hoover.catalog
         self.members = Members(store)
         self.services: dict[str, Any] = {}
+        self.steal_items = self.jobs_from = None                  # set by bot.py
         self.commands: dict[str, CommandSpec] = {}
         self.current_feature = ""
         self.features: dict[str, list[str]] = {"loaded": [], "disabled": [], "failed": []}

@@ -551,17 +551,28 @@ class Store:
 
     # -- albums: Telegram offers no way to ask for an album's other items, so each one is noted on arrival ------
     ALBUM_KEEP_S = 90 * 86400
+    RECENT_KEEP_S = 2 * 86400     # loose photos/GIFs/videos, for "the ones I just sent"
 
     def album_add(self, chat_id: int, group_id: str, message_id: int, job: dict) -> None:
         now = self.now()
         self.db.execute("INSERT OR REPLACE INTO album_items(chat_id,group_id,message_id,job,ts) VALUES(?,?,?,?,?)",
                         (chat_id, group_id, message_id, json.dumps(job), now))
         self.db.execute("DELETE FROM album_items WHERE ts<?", (now - self.ALBUM_KEEP_S,))
+        self.db.execute("DELETE FROM album_items WHERE group_id='' AND ts<?", (now - self.RECENT_KEEP_S,))
 
     def album(self, chat_id: int, group_id: str) -> list[dict]:
+        if not group_id:
+            return []
         rows = self.db.execute("SELECT job FROM album_items WHERE chat_id=? AND group_id=? ORDER BY message_id",
                                (chat_id, group_id))
         return [json.loads(r["job"]) for r in rows]
+
+    def recent_media(self, chat_id: int, since: float, by: int | None = None, limit: int = 30) -> list[dict]:
+        """The newest photos/GIFs/videos noted in a chat since `since`, oldest first."""
+        rows = self.db.execute("SELECT job FROM album_items WHERE chat_id=? AND ts>=? ORDER BY message_id DESC",
+                               (chat_id, since))
+        jobs = [j for j in (json.loads(r["job"]) for r in rows) if by is None or j.get("by") == by]
+        return jobs[:limit][::-1]
 
 
 _DDL_CREATE = re.compile(

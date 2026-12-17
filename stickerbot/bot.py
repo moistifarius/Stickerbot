@@ -135,12 +135,12 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
     @dp.message.outer_middleware()
     async def note_album(handler, msg: Message, data: dict):
         try:
-            if msg.media_group_id and (msg.chat.id in app.groups() or
-                                       (msg.chat.type == "private" and app.can(uid(msg), "trusted"))):
+            if msg.chat.id in app.groups() or (msg.chat.type == "private" and app.can(uid(msg), "trusted")):
                 job = media_job(msg)
                 if job:
                     job["caption"] = None        # message text is not kept; its emoji is already in the job
-                    store.album_add(msg.chat.id, msg.media_group_id, msg.message_id, job)
+                    job["by"] = uid(msg)
+                    store.album_add(msg.chat.id, msg.media_group_id or "", msg.message_id, job)
         except Exception:  # noqa: BLE001 - noting an album must never break handling
             log.exception("album tracking failed")
         return await handler(msg, data)
@@ -350,7 +350,7 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
         if src.media_group_id:
             items = store.album(msg.chat.id, src.media_group_id)
             if len(items) > 1:
-                await steal_album(msg, items, word)
+                await steal_items(msg, items, word)
                 return
             await app.respond(msg, "I only saw one item of that album (it was posted before I could "
                                    "track albums), so I'm taking just this one.")
@@ -369,7 +369,8 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
                                    msg_date=msg.date.timestamp() if msg.date else None))
         await app.react(msg.chat.id, msg.message_id, "👀")
 
-    async def steal_album(msg: Message, items: list[dict], word: str | None) -> None:
+    async def steal_items(msg: Message, items: list[dict], word: str | None, title: str = "Album") -> int | None:
+        """Queue many as one batch. Returns how many (0 = all known already), None if not admitted."""
         todo = []
         for job in items:
             if word in VARIANTS:
@@ -377,18 +378,32 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
             if not store.is_seen(job["uid"]):
                 todo.append(job)
         if not todo:
-            await app.respond(msg, f"Already got all {len(items)} from that album 👌", output=False)
-            return
+            await app.respond(msg, f"Already got all {len(items)} of those 👌", output=False)
+            return 0
         reason = await hoover.admit(with_origin(dict(todo[0]), msg, "steal"), msg)
         if reason:
             log.info("steal refused: %s", reason)
-            return
-        batch = hoover.start_batch(msg.chat.id, "Album", len(todo))
+            return None
+        batch = hoover.start_batch(msg.chat.id, title, len(todo))
         for job in todo:
             job = with_origin(job, msg, "steal", force=True, batch=batch, reply_to=msg.message_id)
             job["message_id"] = None      # no per-item reactions; the undo button uses reply_to
             hoover.enqueue(job)
         await app.react(msg.chat.id, msg.message_id, "👀")
+        return len(todo)
+
+    def jobs_from(chat_id: int, src: Message | None) -> list[dict]:
+        """The message replied to, or its whole album if that was noted."""
+        if src is None:
+            return []
+        if src.media_group_id:
+            items = store.album(chat_id, src.media_group_id)
+            if len(items) > 1:
+                return items
+        job = sticker_job(src) or media_job(src)
+        return [job] if job else []
+
+    app.steal_items, app.jobs_from = steal_items, jobs_from    # for features that file things
 
     @app.command("grab", "Hoover a whole pack (reply to a sticker, or give a pack link)", "trusted")
     async def grab_cmd(msg: Message, command: CommandObject) -> None:
