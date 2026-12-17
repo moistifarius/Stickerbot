@@ -203,3 +203,26 @@ def test_daily_cap_and_failures(tmp_path):
         assert len(model.calls) == 3
 
     run(go())
+
+
+def test_an_album_just_sent_and_a_removed_one_stays_removed(tmp_path):
+    t, model = make(tmp_path)
+
+    async def go():
+        await t.h.start()
+        for i in (1, 2, 3):
+            t.fake.files[f"A{i}"] = jpg(i)
+            await t.send(t.msg(user=FRIEND, media_group_id="alb", **photo(f"A{i}", f"al{i}")))
+        model.next = recent()
+        await ask(t)
+        await t.drain()
+        assert count(t) == 3
+        await t.send(t.msg(user=OWNER, text="/undo"))
+        await t.drain()
+        assert count(t) == 2
+        model.next = recent("anyone", minutes=1440)
+        await ask(t)
+        await t.drain()
+        assert count(t) == 2
+
+    run(go())

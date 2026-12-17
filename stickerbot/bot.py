@@ -369,8 +369,10 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
                                    msg_date=msg.date.timestamp() if msg.date else None))
         await app.react(msg.chat.id, msg.message_id, "👀")
 
-    async def steal_items(msg: Message, items: list[dict], word: str | None, title: str = "Album") -> int | None:
-        """Queue many as one batch. Returns how many (0 = all known already), None if not admitted."""
+    async def steal_items(msg: Message, items: list[dict], word: str | None, title: str = "Album",
+                          force: bool = True) -> int | None:
+        """Queue many as one batch. Returns how many (0 = all known already), None if not admitted.
+        force=False leaves removed stickers removed (a sweep must not undo the group's vetoes)."""
         todo = []
         for job in items:
             if word in VARIANTS:
@@ -386,24 +388,13 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
             return None
         batch = hoover.start_batch(msg.chat.id, title, len(todo))
         for job in todo:
-            job = with_origin(job, msg, "steal", force=True, batch=batch, reply_to=msg.message_id)
+            job = with_origin(job, msg, "steal", force=force, batch=batch, reply_to=msg.message_id)
             job["message_id"] = None      # no per-item reactions; the undo button uses reply_to
             hoover.enqueue(job)
         await app.react(msg.chat.id, msg.message_id, "👀")
         return len(todo)
 
-    def jobs_from(chat_id: int, src: Message | None) -> list[dict]:
-        """The message replied to, or its whole album if that was noted."""
-        if src is None:
-            return []
-        if src.media_group_id:
-            items = store.album(chat_id, src.media_group_id)
-            if len(items) > 1:
-                return items
-        job = sticker_job(src) or media_job(src)
-        return [job] if job else []
-
-    app.steal_items, app.jobs_from = steal_items, jobs_from    # for features that file things
+    app.steal_items = steal_items                              # for features that file things
 
     @app.command("grab", "Hoover a whole pack (reply to a sticker, or give a pack link)", "trusted")
     async def grab_cmd(msg: Message, command: CommandObject) -> None:

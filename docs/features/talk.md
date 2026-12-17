@@ -6,7 +6,7 @@ Off unless `ANTHROPIC_API_KEY` is set (`/status` says `talk: on` or `off`). Uses
 message, with no conversation memory.
 
 ## What it can do
-- Sticker the photos, GIFs and videos posted recently in the chat (yours or everyone's, last N, up to 30).
+- Sticker the photos, GIFs and videos posted recently in the chat (yours or everyone's, last N, up to 30). Removed stickers stay removed.
 - Sticker the message you reply to, and the rest of its album.
 - `/help`, `/packs`, `/bestof`, `/grab`, `/undo`, `/remove`.
 - Otherwise it just answers in a line or two.
