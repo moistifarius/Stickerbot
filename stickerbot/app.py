@@ -153,6 +153,7 @@ class App:
         if chat_id not in extra:
             return False
         self.store.put("extra_groups", [c for c in extra if c != chat_id])
+        self.members.clear()       # people of that group are no longer members; the others re-appear when they write
         return True
 
     def bind(self, chat_id: int) -> bool:

@@ -88,3 +88,53 @@ def test_strangers_dm_albums_are_not_recorded(tmp_path):
         assert t.store.album(RANDO, "alb1") == []
 
     run(go())
+
+
+def test_unbinding_a_group_forgets_its_people_and_being_removed_drops_it(tmp_path):
+    t = H(tmp_path)
+
+    async def go():
+        await t.h.start()
+        await t.send(t.msg(user=OWNER, chat=SECOND, text="/bind"))
+        await t.send(t.msg(user=RANDO, chat=SECOND, text="hi"))
+        assert t.app.role_of(RANDO) == "member"
+        await t.send(t.msg(user=OWNER, chat=SECOND, text="/unbind"))
+        assert t.app.role_of(RANDO) == "anyone"
+        await t.dm(RANDO, "")
+        await t.send(t.msg(user=RANDO, chat=RANDO, **sticker("dmx")))
+        await t.drain()
+        assert count(t) == 0
+        await t.send(t.msg(user=OWNER, chat=SECOND, text="/bind"))
+        from helpers import my_chat_member
+        await t.feed(my_chat_member=my_chat_member(SECOND, "kicked"))
+        assert t.app.groups() == {GROUP}
+
+    run(go())
+
+
+def test_album_adds_get_undo_buttons_and_an_acknowledgement(tmp_path):
+    t = H(tmp_path, features=[("veto", veto.setup)])
+
+    async def go():
+        await t.h.start()
+        items = [await t.send(album_item(t, i)) for i in (1, 2)]
+        cmd = await t.send(t.msg(user=FRIEND, text="/steal", reply=items[0]))
+        await t.drain()
+        rows = t.store.db.execute("SELECT message_id FROM veto_offers").fetchall()
+        assert [r["message_id"] for r in rows] == [cmd["message_id"]] * 2
+        assert any(n == "SetMessageReaction" and m.reaction and m.reaction[0].emoji == "👀" for n, m in t.bot.sent)
+
+    run(go())
+
+
+def test_waiting_behind_slow_jobs_does_not_cost_a_sticker_its_undo_button(tmp_path):
+    t = H(tmp_path, features=[("veto", veto.setup)])
+
+    async def go():
+        await t.h.start()
+        await t.send(t.msg(user=RANDO, ts=int(t.clock.now()), **sticker("waits")))
+        t.clock.advance(900)                      # the queue was busy for 15 minutes
+        await t.drain()
+        assert t.store.db.execute("SELECT COUNT(*) FROM veto_offers").fetchone()[0] == 1
+
+    run(go())

@@ -593,7 +593,7 @@ class Hoover:
         else:
             fmt = "static" if job.get("media") in ("photo", "image") else "video"
         sent = job.get("msg_date")
-        late = bool(sent) and self.now() - sent > self.cfg.env("LATE_SECONDS", 300, float)
+        late = bool(sent) and (job.get("_queued") or self.now()) - sent > self.cfg.env("LATE_SECONDS", 300, float)
         return Ctx(
             job=job, kind=kind, fmt=fmt, caption=job.get("caption"), source_set=job.get("set_name"),
             adder_id=job.get("user_id"), chat_id=job.get("chat_id"), message_id=job.get("message_id"),
@@ -831,7 +831,7 @@ class Hoover:
             return False
         job_id, attempts, op = row["id"], row["attempts"], row["op"]
         job = json.loads(row["payload"])
-        job["_id"], job["_attempts"] = job_id, attempts
+        job["_id"], job["_attempts"], job["_queued"] = job_id, attempts, row["created"]
         try:
             job["_state"] = json.loads(row["state"]) if row["state"] else {}
         except ValueError:

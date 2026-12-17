@@ -55,7 +55,7 @@ def setup(app) -> None:
     # ------------------------------------------------------------------ hooks
     async def on_added(row, ctx) -> None:
         chat = ctx.chat_id
-        if chat is None or chat not in app.groups() or ctx.message_id is None:
+        if chat is None or chat not in app.groups() or (ctx.job.get("reply_to") or ctx.message_id) is None:
             return
         if ctx.late or ctx.origin not in ORIGINS:
             return

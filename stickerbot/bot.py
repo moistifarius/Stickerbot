@@ -225,8 +225,8 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
             await app.respond(msg, "Send /bind in the group.")
             return
         result = app.add_group(msg.chat.id)
-        text = {"main": "Bound â â stickers in this group are filed from now on.",
-                "extra": "Added â â stickers in this group are filed too.",
+        text = {"main": "Bound ✅ — stickers in this group are filed from now on.",
+                "extra": "Added ✅ — stickers in this group are filed too.",
                 "already": "This group is already bound."}[result]
         await app.respond(msg, text, output=False)
 
@@ -377,7 +377,7 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
             if not store.is_seen(job["uid"]):
                 todo.append(job)
         if not todo:
-            await app.respond(msg, f"Already got all {len(items)} from that album ð", output=False)
+            await app.respond(msg, f"Already got all {len(items)} from that album 👌", output=False)
             return
         reason = await hoover.admit(with_origin(dict(todo[0]), msg, "steal"), msg)
         if reason:
@@ -385,10 +385,10 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
             return
         batch = hoover.start_batch(msg.chat.id, "Album", len(todo))
         for job in todo:
-            job = with_origin(job, msg, "steal", force=True, batch=batch)
-            job["message_id"] = None
+            job = with_origin(job, msg, "steal", force=True, batch=batch, reply_to=msg.message_id)
+            job["message_id"] = None      # no per-item reactions; the undo button uses reply_to
             hoover.enqueue(job)
-        await app.react(msg.chat.id, msg.message_id, "ð")
+        await app.react(msg.chat.id, msg.message_id, "👀")
 
     @app.command("grab", "Hoover a whole pack (reply to a sticker, or give a pack link)", "trusted")
     async def grab_cmd(msg: Message, command: CommandObject) -> None:
@@ -480,6 +480,8 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
     @fallback.my_chat_member()
     async def on_my_chat_member(ev: ChatMemberUpdated) -> None:
         log.info("my_chat_member: chat type %s -> %s", ev.chat.type, ev.new_chat_member.status)
+        if ev.new_chat_member.status in ("left", "kicked") and app.unbind(ev.chat.id):
+            return       # an extra group the bot was removed from: forget it
         if ev.chat.id in app.groups() and ev.new_chat_member.status in ("left", "kicked"):
             await app.alert("Removed from the friend group", "Nothing can be hoovered until I am added back.",
                             key="removed-from-group")
