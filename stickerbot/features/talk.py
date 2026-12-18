@@ -164,7 +164,8 @@ class Talk:
             fid = reply.sticker.file_unique_id
             row = app.store.sticker_for_uid(fid) or app.store.sticker_by_pack_uid(fid, active_only=True)
             return [row] if row and row["status"] == "active" else []
-        media = reply and (reply.photo[-1] if reply.photo else reply.document)
+        media = reply and (reply.photo[-1] if reply.photo else
+                           reply.animation or reply.video or reply.video_note or reply.document)
         if media:
             row = next((r for r in app.store.db.execute(
                 "SELECT * FROM stickers WHERE status='active' AND source_uid LIKE ? ORDER BY id DESC",
@@ -209,7 +210,7 @@ class Talk:
                 apply_variant(job, word)
             elif "cut=0" in source:
                 apply_variant(job, "raw")
-            words = (given or noted.get("said") or "") if add_words else ""
+            words = (given or noted.get("said") or row["caption"] or "") if add_words else ""
             if not words and "#text=" in source:    # it already had words: keep them
                 words = row["caption"] or ""
             if words:

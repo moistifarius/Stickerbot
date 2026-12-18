@@ -232,10 +232,16 @@ def fix(how_many=1, add=True, words="", background="default"):
     return Model.tool("fix_sticker", how_many=how_many, add_caption=add, caption=words, background=background)
 
 
-def make_captions(tmp_path):
-    from stickerbot.features import quote
-    t = H(tmp_path, features=[("quote", quote.setup), ("talk", talk.setup)],
-          environ={"ANTHROPIC_API_KEY": "sk-ant-test-key"})
+def all_features():
+    import importlib, pkgutil
+    import stickerbot.features as pkg
+    return [(m.name, importlib.import_module(f"stickerbot.features.{m.name}").setup)
+            for m in pkgutil.iter_modules(pkg.__path__) if not m.name.startswith("_")]
+
+
+def make_captions(tmp_path, **env):
+    """Every feature loaded, as live."""
+    t = H(tmp_path, features=all_features(), environ={"ANTHROPIC_API_KEY": "sk-ant-test-key", **env})
     model = Model()
     t.app.services["talk"].client = model
     return t, model
@@ -307,5 +313,64 @@ def test_fix_leaves_other_peoples_stickers_and_asks_for_words(tmp_path):
         model.next = fix()
         await ask(t, user=OWNER, reply=replied)
         assert "What should it say" in said(t)[-1] and len(active(t)) == 1
+
+    run(go())
+
+
+def test_fix_with_background_removal_on(tmp_path):
+    from support_cutout import FakeComfy
+
+    async def go():
+        comfy = await FakeComfy("ok").start()
+        t, model = make_captions(tmp_path, COMFYUI_URL=comfy.url)
+        await t.h.start()
+        await posted_with_caption(t, model)
+        [old] = active(t)
+        model.next = fix()
+        await ask(t)
+        await t.drain()
+        [new] = active(t)
+        assert new["id"] != old["id"] and new["caption"].lower() == "big mood"
+        model.next = fix(add=False, background="keep")        # keeps the words, puts the background back
+        await ask(t)
+        await t.drain()
+        [kept] = active(t)
+        assert kept["id"] != new["id"] and kept["caption"].lower() == "big mood"
+        await comfy.stop()
+
+    run(go())
+
+
+def test_fix_after_dm_when_the_note_is_gone_uses_the_recorded_caption(tmp_path):
+    t, model = make_captions(tmp_path)
+
+    async def go():
+        await t.h.start()
+        t.fake.files["A1"] = jpg(1)
+        await t.send(t.msg(user=OWNER, chat=OWNER, caption="big mood", **photo("A1", "al1")))
+        await t.drain()
+        [old] = active(t)
+        t.store.db.execute("DELETE FROM album_items")
+        t.fake.files[old["pack_file_id"]] = jpg(1)            # real Telegram serves a pack sticker's file
+        model.next = fix()
+        await ask(t, user=OWNER, chat=OWNER)
+        await t.drain()
+        [new] = active(t)
+        assert new["id"] != old["id"] and new["caption"].lower() == "big mood"
+
+    run(go())
+
+
+def test_replying_to_an_unknown_video_fixes_nothing(tmp_path):
+    t, model = make_captions(tmp_path)
+
+    async def go():
+        await t.h.start()
+        await posted_with_caption(t, model)
+        video = t.msg(user=FRIEND, video={"file_id": "V", "file_unique_id": "nope", "width": 1, "height": 1,
+                                          "duration": 1})
+        model.next = fix()
+        await ask(t, reply=video)
+        assert "Which one" in said(t)[-1] and active(t)[0]["caption"] is None
 
     run(go())
