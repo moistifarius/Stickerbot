@@ -90,13 +90,13 @@ and live-only facts in `docs/live-checks/`. Any of them can be switched off with
 
 ## Commands by role
 
-Roles: **owner**, **trusted** (`ALLOWED_USERS`, or all members with `TRUST_MEMBERS=1`), **member** (seen in the bound group), **anyone**. `/help` shows what your role may use.
+Roles: **owner**, **trusted** (`ALLOWED_USERS`, or all members with `TRUST_MEMBERS=1`), **member** (seen in the bound group) (anyone who has posted there), **anyone**. `/help` shows what your role may use.
 
 | Role | Commands |
 |---|---|
 | anyone | `/help`, `/packs` |
-| member | `/quote`, `/bestof`, inline search, the veto button |
-| trusted | `/steal`, `/grab`, `/text`, `/clip`, `/emoji`, `/cover`, `/export`, `/ignore`, `/unignore`, `/ignored`, `/pause`, `/resume` |
+| member | `/steal`, `/text`, `/clip`, `/quote`, `/bestof`, photos/GIFs/videos sent in a DM, inline search, the veto button, talking to the bot |
+| trusted | `/grab`, `/emoji`, `/cover`, `/export`, `/ignore`, `/unignore`, `/ignored`, `/pause`, `/resume` |
 | owner | `/bind`, `/unbind`, `/status`, `/logs`, `/undo`, `/remove`, `/removed`, `/restore`, `/rebuild`, `/reindex`, `/lookalikes`, `/alerts` |
 
 The exact role of each command is in the registry (`app.command(name, desc, role)`); a test walks every command with a lower role.

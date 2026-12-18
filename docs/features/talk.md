@@ -16,7 +16,7 @@ message, with no conversation memory.
 - Otherwise it just answers in a line or two.
 
 Permissions are those of the commands: a person who may not `/steal` cannot have the bot sticker things for them.
-`ALLOWED_USERS` (or `TRUST_MEMBERS=1`) decides who is trusted. Anyone in a bound group can talk to it.
+Any member of a bound group (anyone who has posted there) can talk to it and make stickers. Removed stickers stay removed unless a trusted user (`ALLOWED_USERS`, or `TRUST_MEMBERS=1`) asks.
 
 "Recent" means posted since the bot started noting them, at most 24 hours back.
 

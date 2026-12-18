@@ -149,6 +149,8 @@ def test_every_command_denies_every_lower_role(tmp_path):
                     continue
                 before = len(called)
                 for chat in ("group", "dm", "foreign"):
+                    if chat == "group" and role == "anyone" and spec.role == "member":
+                        continue          # speaking in the group is what makes you a member
                     u = who(role)
                     cid = {"group": GROUP, "dm": u, "foreign": -555}[chat]
                     await t.send(t.msg(user=u, chat=cid, text=f"/{spec.name} x"))

@@ -207,7 +207,7 @@ def setup(app) -> None:
 
     app.services["caption_job"] = captioned
 
-    @app.command("text", "Reply to a photo or sticker: add a caption", "trusted")
+    @app.command("text", "Reply to a photo or sticker: add a caption", "member")
     async def cmd_text(msg, command) -> None:
         pos, raw, rest = caption.parse_args(command.args if command else "")
         words = caption.normalize(rest, upper=bool(text_upper))

@@ -20,9 +20,9 @@ PACK = "stickies_1_by_hooverbot"
 EXPECTED_ROLES = {
     "start": "anyone", "help": "anyone", "packs": "anyone",
     "quote": "member", "bestof": "member",
-    "steal": "trusted", "grab": "trusted", "ignore": "trusted", "unignore": "trusted", "ignored": "trusted",
+    "steal": "member", "grab": "trusted", "ignore": "trusted", "unignore": "trusted", "ignored": "trusted",
     "pause": "trusted", "resume": "trusted", "cover": "trusted", "export": "trusted", "emoji": "trusted",
-    "text": "trusted", "clip": "trusted",
+    "text": "member", "clip": "member",
     "status": "owner", "logs": "owner", "bind": "owner", "unbind": "owner", "rebuild": "owner", "undo": "owner", "remove": "owner",
     "removed": "owner", "restore": "owner", "reindex": "owner", "lookalikes": "owner", "alerts": "owner",
 }

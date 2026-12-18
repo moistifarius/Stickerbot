@@ -8,10 +8,10 @@ GIF (or sped it up). Now it looks at the video and takes the liveliest 3 seconds
 
 * Send the bot (in a DM, trusted users) or `/steal` a video or GIF: the sticker starts where the most happens.
   Nothing is said about it; the sticker just is better.
-* `/clip 4.5` as a reply to a video or GIF (trusted users): make the sticker start at 4.5 seconds. Accepted forms:
+* `/clip 4.5` as a reply to a video or GIF (members): make the sticker start at 4.5 seconds. Accepted forms:
   `4.5`, `4,5`, `4.5s`, `1:05` or `1:05.5` (minutes:seconds). Plain `/clip` lets the bot pick.
   The bot reacts with 👀 and sends the finished sticker back, like `/steal`.
-* `/clip 4.5` in the caption of a video you DM to the bot works as well (trusted users only, DM only; a caption in
+* `/clip 4.5` in the caption of a video you DM to the bot works as well (DM only; a caption in
   a message somebody else wrote and you `/steal` is ignored on purpose).
 * If the start is past the end of the video the user is told "That video is only X s long" and nothing is added.
 * Usage and refusal texts stay in a DM; in a group they go to the user's DM or delete themselves after 60 s.

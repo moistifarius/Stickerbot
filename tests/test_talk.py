@@ -138,20 +138,28 @@ def test_replied_photo(tmp_path):
     run(go())
 
 
-def test_a_member_gets_no_sticker_tools_and_a_made_up_call_does_nothing(tmp_path):
+def test_a_member_can_sticker_but_not_bring_back_removed_ones_or_run_owner_things(tmp_path):
     t, model = make(tmp_path)
 
     async def go():
         await t.h.start()
-        await t.send(post(t, 1, user=RANDO))
+        first = await t.send(post(t, 1, user=RANDO))
+        await t.send(post(t, 2, user=RANDO))
         model.next = recent()
         await ask(t, user=RANDO)
         await t.drain()
-        assert count(t) == 0 and "can't do that" in said(t)[-1]
-        assert "sticker_recent_media" not in model.offered()
+        assert count(t) == 2 and "sticker_recent_media" in model.offered()
+        await t.send(t.msg(user=OWNER, text="/undo"))
+        await t.drain()
+        assert count(t) == 1
+        for words in ("/steal",):
+            await t.send(t.msg(user=RANDO, text=words, reply=first))
+            await t.send(t.msg(user=RANDO, text=words, reply=t.msg(user=RANDO, **photo("A2", "al2"))))
+        await t.drain()
+        assert count(t) == 1
         model.next = Model.tool("run_command", command="unbind")
         await ask(t, user=RANDO)
-        assert GROUP in t.app.groups()
+        assert GROUP in t.app.groups() and "can't do that" in said(t)[-1]
 
     run(go())
 

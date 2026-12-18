@@ -163,10 +163,8 @@ def test_server_down_adds_uncut(tmp_path):
 def test_roles_nobody_untrusted_reaches_comfyui(tmp_path):
     async def body(r):
         await r.t.send(r.t.msg(user=RANDO, **hp.photo("G1", "g1")))        # a photo in the group, no /steal
-        await r.photo("p2", user=RANDO)                                    # a stranger's DM
+        await r.photo("p2", user=7777)                                    # a stranger's DM
         await r.t.send(r.t.msg(user=hp.OTHER, chat=hp.OTHER, **hp.photo("O1", "o1")))
-        await r.steal("cut", uid="p3", user=RANDO)                         # a member is not trusted
-        await r.steal("raw", uid="p4", user=hp.OTHER)
         await r.t.drain(advance=True)
         assert not r.contacted() and r.t.store.sticker_for_uid("m:p3#cut=1") is None
         assert r.t.store.sticker_for_uid("m:g1") is None

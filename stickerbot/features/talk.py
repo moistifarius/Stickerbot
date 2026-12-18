@@ -230,7 +230,7 @@ class Talk:
         if not jobs:
             return problem or "I couldn't redo that one."
         for row_id, job in jobs:
-            job = with_origin(job, msg, "steal", force=True, send_result=True, reply_to=msg.message_id,
+            job = with_origin(job, msg, "steal", force=app.can(uid, "trusted"), send_result=True, reply_to=msg.message_id,
                               replaces=row_id)
             reason = await app.hoover.admit(dict(job), msg)
             if reason:

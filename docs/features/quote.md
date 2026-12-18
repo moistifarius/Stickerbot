@@ -35,7 +35,7 @@ sticker itself holds only the small round picture). The author's name and the te
 in the catalogue as the sticker's caption, for the bot's own search and gallery; they are never sent to Telegram
 as sticker keywords.
 
-## `/text` (trusted users)
+## `/text` (members)
 
 Reply to a photo, an image file (PNG, JPEG, WEBP) or a static sticker:
 

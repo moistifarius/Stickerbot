@@ -280,22 +280,21 @@ def test_plain_clip_lets_the_bot_pick(tmp_path, seen, analysed):
     assert len(analysed) == 1 and 5.6 <= seen[0][0] <= 6.4
 
 
-def test_roles_a_member_or_stranger_cannot_use_clip(tmp_path, seen):
+def test_roles_a_stranger_cannot_use_clip(tmp_path, seen):
     t = make(tmp_path)
     t.fake.files["Fv1"] = make_burst(15, ((6, 9),))
 
     async def go():
         await t.h.start()
         src = t.msg(user=OWNER, **video("v1"))
-        await t.send(t.msg(user=RANDO, text="/clip 3", reply=src))                          # a member, in the group
+        await t.send(t.msg(user=RANDO, chat=-999, text="/clip 3", reply=src))              # an unbound group
         await t.send(t.msg(user=9999, chat=9999, text="/clip 3", reply=t.msg(user=9999, chat=9999, **video("v1"))))   # a stranger, DM
-        await t.send(t.msg(user=9999, text="/clip 3", reply=src))                           # a stranger in the group
         await t.drain()
 
     run(go())
     assert seen == [] and t.store.sticker_for_uid("m:v1") is None
     assert t.bot.texts() == []                      # not even a refusal text (strangers get nothing)
-    assert "/clip" not in t.app.help_text("member") and "/clip" in t.app.help_text("trusted")
+    assert "/clip" not in t.app.help_text("anyone") and "/clip" in t.app.help_text("member")
 
 
 def test_clip_in_an_unbound_foreign_group_does_nothing(tmp_path, seen):

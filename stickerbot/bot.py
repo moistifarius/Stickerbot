@@ -51,7 +51,7 @@ memory_handler = MemoryLogHandler()
 
 INTRO = """<b>Sticker hoover</b> 🧹
 Every sticker posted where I can see it lands in our packs (no duplicates).
-DM me a photo, image, GIF or short video (trusted users) to make a sticker; put an emoji in the caption to tag it."""
+DM me a photo, image, GIF or short video to make a sticker; put an emoji in the caption to tag it."""
 
 
 def sticker_job(msg: Message) -> dict | None:
@@ -135,7 +135,7 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
     @dp.message.outer_middleware()
     async def note_album(handler, msg: Message, data: dict):
         try:
-            if msg.chat.id in app.groups() or (msg.chat.type == "private" and app.can(uid(msg), "trusted")):
+            if msg.chat.id in app.groups() or (msg.chat.type == "private" and app.can(uid(msg), "member")):
                 job = media_job(msg)
                 if job:
                     job["caption"] = None
@@ -340,7 +340,7 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
             return
         await app.respond(msg, "Putting it back…", output=False)
 
-    @app.command("steal", "Reply to a photo/GIF/video/sticker to add it (also un-blocks a removed one)", "trusted")
+    @app.command("steal", "Reply to a photo/GIF/video/sticker to add it (also un-blocks a removed one)", "member")
     async def steal_cmd(msg: Message, command: CommandObject) -> None:
         src = msg.reply_to_message
         job = src and (sticker_job(src) or media_job(src))
@@ -366,7 +366,8 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
             log.info("steal refused: %s", reason)
             return
         hoover.enqueue(with_origin(job, src, "steal", user_id=uid(msg), private=msg.chat.type == "private",
-                                   send_result=True, reply_to=msg.message_id, force=True,
+                                   send_result=True, reply_to=msg.message_id,
+                                   force=app.can(uid(msg), "trusted"),    # only they bring back a removed one
                                    msg_date=msg.date.timestamp() if msg.date else None))
         await app.react(msg.chat.id, msg.message_id, "👀")
 
@@ -374,6 +375,7 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
                           force: bool = True) -> int | None:
         """Queue many as one batch. Returns how many (0 = all known already), None if not admitted.
         force=False leaves removed stickers removed (a sweep must not undo the group's vetoes)."""
+        force = force and app.can(uid(msg), "trusted")
         todo = []
         for job in items:
             if word in VARIANTS:
@@ -453,10 +455,6 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
     async def on_media(msg: Message) -> None:
         if app.role_of(uid(msg)) == "anyone":
             return   # a stranger's DM never causes a reply
-        if not app.can(uid(msg), "trusted"):
-            await app.say_plain(msg.chat.id, "Only the owner's friends can turn media into stickers. "
-                                             "Stickers are always welcome.", reply_to=msg.message_id)
-            return
         job = media_job(msg)
         if not job:
             await app.say_plain(msg.chat.id, "I can only use images, GIFs and videos.", reply_to=msg.message_id)

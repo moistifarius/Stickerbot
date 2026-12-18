@@ -205,16 +205,18 @@ def test_text_without_words_or_reply_explains(tmp_path):
     assert t.bot.texts() == [qf.M6] * 3 and sq.jobs(t) == []
 
 
-def test_text_member_is_ignored(tmp_path):
+def test_text_works_for_a_member_and_not_from_outside_the_group(tmp_path):
     t = make(tmp_path)
     src = photo_src(t)
 
     async def go():
         await t.h.start()
         await t.send(src)
-        return await sq.text(t, src, "hi", user=RANDO)
-    cmd = run(go())
-    assert sq.jobs(t) == [] and reacts_on(t, cmd) == [] and t.bot.texts() == []
+        outside = await sq.text(t, src, "hi", user=RANDO, chat=-999)
+        assert sq.jobs(t) == [] and reacts_on(t, outside) == []
+        await sq.text(t, src, "hi", user=RANDO)
+        assert len(sq.uploads(t)) == 1
+    run(go())
 
 
 def test_text_caption_failure_fails_job_and_adds_nothing(tmp_path, monkeypatch):

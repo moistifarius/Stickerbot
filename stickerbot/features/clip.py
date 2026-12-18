@@ -169,7 +169,7 @@ def setup(app) -> None:
         else:
             await app.explain(msg, text)
 
-    @app.command("clip", "Reply to a video/GIF: /clip 4.5 starts the sticker at 4.5 s (plain /clip: I pick)", "trusted")
+    @app.command("clip", "Reply to a video/GIF: /clip 4.5 starts the sticker at 4.5 s (plain /clip: I pick)", "member")
     async def clip_cmd(msg, command) -> None:
         src = msg.reply_to_message
         job = src and media_job(src)
