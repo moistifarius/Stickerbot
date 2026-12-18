@@ -138,7 +138,8 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
             if msg.chat.id in app.groups() or (msg.chat.type == "private" and app.can(uid(msg), "trusted")):
                 job = media_job(msg)
                 if job:
-                    job["caption"] = None        # message text is not kept; its emoji is already in the job
+                    job["caption"] = None
+                    job["said"] = split_variant(msg.caption)[1] or None    # drawn on the sticker only if asked
                     job["by"] = uid(msg)
                     store.album_add(msg.chat.id, msg.media_group_id or "", msg.message_id, job)
         except Exception:  # noqa: BLE001 - noting an album must never break handling

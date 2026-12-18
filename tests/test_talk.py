@@ -46,7 +46,7 @@ def post(t, i, user=FRIEND, chat=GROUP):
 
 
 def recent(who="sender", count_=0, minutes=15):
-    return Model.tool("sticker_recent_media", whose=who, minutes=minutes, count=count_, background="default")
+    return Model.tool("sticker_recent_media", whose=who, minutes=minutes, count=count_, captions=False, background="default")
 
 
 def ask(t, user=FRIEND, chat=GROUP, words="@hooverbot make those stickers", **kw):
@@ -224,5 +224,88 @@ def test_an_album_just_sent_and_a_removed_one_stays_removed(tmp_path):
         await ask(t)
         await t.drain()
         assert count(t) == 2
+
+    run(go())
+
+
+def fix(how_many=1, add=True, words="", background="default"):
+    return Model.tool("fix_sticker", how_many=how_many, add_caption=add, caption=words, background=background)
+
+
+def make_captions(tmp_path):
+    from stickerbot.features import quote
+    t = H(tmp_path, features=[("quote", quote.setup), ("talk", talk.setup)],
+          environ={"ANTHROPIC_API_KEY": "sk-ant-test-key"})
+    model = Model()
+    t.app.services["talk"].client = model
+    return t, model
+
+
+def active(t):
+    return t.store.db.execute("SELECT * FROM stickers WHERE status='active' ORDER BY id").fetchall()
+
+
+async def posted_with_caption(t, model, i=1, captions=False):
+    t.fake.files[f"A{i}"] = jpg(i)
+    p = await t.send(t.msg(user=FRIEND, caption="big mood", **photo(f"A{i}", f"al{i}")))
+    model.next = Model.tool("sticker_recent_media", whose="sender", minutes=15, count=0, captions=captions,
+                            background="default")
+    await ask(t)
+    await t.drain()
+    return p
+
+
+def test_missing_caption_is_fixed_by_replacing(tmp_path):
+    t, model = make_captions(tmp_path)
+
+    async def go():
+        await t.h.start()
+        await posted_with_caption(t, model)
+        [old] = active(t)
+        assert old["caption"] is None
+        model.next = fix()
+        await ask(t, words="@hooverbot you didnt include the caption")
+        await t.drain()
+        [new] = active(t)
+        assert new["id"] != old["id"] and new["caption"].lower() == "big mood"
+        assert count(t) == 1
+        assert "big mood" not in model.calls[-1]["messages"][0]["content"].lower()   # the words stay here
+        model.next = fix(words="other words")                # and again, with new words
+        await ask(t)
+        await t.drain()
+        assert len(active(t)) == 1 and "other" in active(t)[0]["caption"].lower()
+
+    run(go())
+
+
+def test_captions_when_asked_up_front(tmp_path):
+    t, model = make_captions(tmp_path)
+
+    async def go():
+        await t.h.start()
+        await posted_with_caption(t, model, captions=True)
+        [row] = active(t)
+        assert "mood" in row["caption"].lower()
+
+    run(go())
+
+
+def test_fix_leaves_other_peoples_stickers_and_asks_for_words(tmp_path):
+    t, model = make_captions(tmp_path)
+
+    async def go():
+        await t.h.start()
+        await t.send(t.msg(user=RANDO, **sticker("theirs1")))
+        await t.drain()
+        [row] = active(t)
+        theirs = sticker(row["pack_uid"])
+        theirs["sticker"]["file_unique_id"] = row["pack_uid"]
+        replied = t.msg(user=RANDO, **theirs)
+        model.next = fix()
+        await ask(t, reply=replied)
+        assert "yours" in said(t)[-1]
+        model.next = fix()
+        await ask(t, user=OWNER, reply=replied)
+        assert "What should it say" in said(t)[-1] and len(active(t)) == 1
 
     run(go())

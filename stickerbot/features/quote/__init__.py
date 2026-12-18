@@ -194,6 +194,19 @@ def setup(app) -> None:
     app.hooks.on("render", render_hook, owner="quote")
 
     # -------------------------------------------------------------------- /text
+    def captioned(job: dict, text: str, pos: str = "bottom") -> bool:
+        """Make a still-picture job draw `text` on it, as /text does. False if it cannot."""
+        words = caption.normalize(text or "", upper=bool(text_upper))
+        if not words or job.get("kind") != "media" or job.get("media") not in ("photo", "image"):
+            return False
+        h = hashlib.sha256(words.encode("utf-8")).hexdigest()[:12]
+        variant = f"text={pos}:{h}" + (";cut=0" if job.get("cutout") == "off" else "")
+        job.update(uid=f"{job['uid'].split('#')[0]}#{variant}", variant=variant, caption=words,
+                   text={"text": words, "pos": pos})
+        return True
+
+    app.services["caption_job"] = captioned
+
     @app.command("text", "Reply to a photo or sticker: add a caption", "trusted")
     async def cmd_text(msg, command) -> None:
         pos, raw, rest = caption.parse_args(command.args if command else "")

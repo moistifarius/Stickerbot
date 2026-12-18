@@ -14,9 +14,12 @@ import time
 
 import anthropic
 from aiogram import F
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandObject
 from aiogram.types import Message
 
+from ..bot import apply_variant, with_origin
+from ..engine import Transient
 from ..redact import add_secret, redact
 
 log = logging.getLogger("stickerbot")
@@ -28,12 +31,15 @@ MAX_TEXT = 1000            # characters of the message that are sent
 MAX_REPLY = 600
 MAX_ITEMS = 30             # media taken in one request
 MAX_MINUTES = 24 * 60
+MAX_FIX = 10               # stickers redone in one request
 BACKGROUND = {"default": None, "cut": "cut", "keep": "raw"}
 COMMANDS = ("help", "packs", "bestof", "grab", "undo", "remove")
 
 SYSTEM = """You are Stickerbot, the Telegram bot that runs a friend group's sticker packs. Someone is talking to you.
 Stickers posted in the group are filed into the packs automatically; photos, GIFs and videos are only turned into \
 stickers when somebody asks, or when sent to you in a direct message.
+If they say a sticker is wrong (missing its caption or words, text cut off, background that should stay or go), \
+that is fix_sticker, if you have it.
 If the message asks for something one of your tools does, call that one tool. Otherwise answer in one or two short, \
 casual sentences of plain text (no Markdown). You can only do what your tools do: if asked for anything else, or for a tool you were not given \
 (the sender is not allowed to use it), say so plainly. Never claim to have done something you did not call a tool for.
@@ -110,10 +116,22 @@ class Talk:
                                           "description": "sender = only what this person posted"},
                                 "minutes": {"type": "integer", "description": "how far back to look; 15 if unsaid"},
                                 "count": {"type": "integer", "description": "only the newest N; 0 = all of them"},
+                                "captions": {"type": "boolean",
+                                             "description": "draw each picture's own posted caption on it"},
                                 "background": BG}))
             tools.append(_tool("sticker_replied_media",
                                "Turn the message being replied to (and the rest of its album) into stickers.",
                                {"background": BG}))
+            tools.append(_tool(
+                "fix_sticker",
+                "Redo stickers that came out wrong and replace them. Targets the replied-to sticker or picture, "
+                "otherwise the sender's newest stickers.",
+                {"how_many": {"type": "integer", "description": "newest N when not replying; 1 if unsaid, "
+                                                               "0 = all from the last 15 minutes"},
+                 "add_caption": {"type": "boolean", "description": "should words be written on it"},
+                 "caption": {"type": "string", "description": "the words, only if the message gives them; "
+                                                             "empty = those the picture was posted with"},
+                 "background": BG}))
         names = self.commands_for(user_id)
         if names:
             tools.append(_tool("run_command",
@@ -137,6 +155,104 @@ class Talk:
         return (f"chat: {'direct message' if msg.chat.type == 'private' else 'group'}\n"
                 f"sender role: {app.role_of(uid)}\nreplying to: {kind}\n"
                 f"photos/GIFs/videos in the last 15 minutes: {mine} from the sender, {everyone} in total")
+
+    # ------------------------------------------------------------------ fix
+    def fix_targets(self, msg: Message, how_many: int) -> list:
+        app, uid = self.app, msg.from_user.id
+        reply = msg.reply_to_message
+        if reply is not None and reply.sticker:
+            fid = reply.sticker.file_unique_id
+            row = app.store.sticker_for_uid(fid) or app.store.sticker_by_pack_uid(fid, active_only=True)
+            return [row] if row and row["status"] == "active" else []
+        media = reply and (reply.photo[-1] if reply.photo else reply.document)
+        if media:
+            row = next((r for r in app.store.db.execute(
+                "SELECT * FROM stickers WHERE status='active' AND source_uid LIKE ? ORDER BY id DESC",
+                (f"m:{media.file_unique_id}%",))), None)
+            return [row] if row else []
+        since = app.clock.now() - (15 * 60 if how_many == 0 else 86400)
+        return app.store.stickers_by_adder(uid, since, min(how_many or MAX_FIX, MAX_FIX))[::-1]
+
+    async def fix(self, msg: Message, args: dict) -> str:
+        app, uid = self.app, msg.from_user.id
+        try:
+            how_many = max(0, int(args.get("how_many", 1)))
+        except (TypeError, ValueError):
+            how_many = 1
+        rows = self.fix_targets(msg, how_many)
+        if not rows:
+            return "Which one? Reply to the sticker and tell me what's wrong."
+        remove = app.commands.get("remove")
+        rows = [r for r in rows if r["adder_id"] == uid or (remove and app.can(uid, remove.role))]
+        if not rows:
+            return "That one isn't yours, so I'll leave it."
+        word = BACKGROUND.get(args.get("background"))
+        add_words, given = bool(args.get("add_caption")), str(args.get("caption") or "").strip()
+        captioned = app.services.get("caption_job")
+        jobs, problem = [], ""
+        for row in rows:
+            source = row["source_uid"]
+            base = source.split("#")[0]
+            noted = app.store.noted(base) if base.startswith("m:") else None
+            if noted is None:                       # no original any more: work from the sticker itself
+                if row["fmt"] != "static":
+                    problem = "I can only redo moving ones from the original. Send it to me again."
+                    continue
+                if word:
+                    problem = "I don't have the original any more. Send it again to change the background."
+                    continue
+                noted = {"kind": "media", "media": "image", "file_id": row["pack_file_id"], "suffix": ".webp",
+                         "uid": "m:" + row["pack_uid"], "cutout": "off"}
+            job = {k: v for k, v in noted.items() if k not in ("by", "said")}
+            job["emoji"] = row["emoji"]
+            if word:
+                apply_variant(job, word)
+            elif "cut=0" in source:
+                apply_variant(job, "raw")
+            words = (given or noted.get("said") or "") if add_words else ""
+            if not words and "#text=" in source:    # it already had words: keep them
+                words = row["caption"] or ""
+            if words:
+                if captioned is None or not captioned(job, words):
+                    problem = "I can only put words on still pictures."
+                    continue
+            elif add_words:
+                problem = "What should it say?"
+                continue
+            elif not word:
+                problem = "What should I change? The words, or the background?"
+                continue
+            if job["uid"] == source:
+                problem = "It's already like that."
+                continue
+            jobs.append((row["id"], job))
+        if not jobs:
+            return problem or "I couldn't redo that one."
+        for row_id, job in jobs:
+            job = with_origin(job, msg, "steal", force=True, send_result=True, reply_to=msg.message_id,
+                              replaces=row_id)
+            reason = await app.hoover.admit(dict(job), msg)
+            if reason:
+                log.info("fix refused: %s", reason)
+                return "I'm not allowed to add those right now."
+            app.enqueue("add", job)
+        await app.react(msg.chat.id, msg.message_id, "👀")
+        return problem
+
+    async def replaced(self, job: dict, outcome: str, detail: str) -> None:
+        """The redone sticker is in: take the old one out. Anything else leaves the old one alone."""
+        old = job.get("replaces")
+        if not old:
+            return
+        if outcome in ("dup", "blocked"):
+            await self.app.say(job["chat_id"], "That came out the same as one we have, so I left the old one.")
+        row = self.app.store.sticker(old)
+        if outcome != "ok" or not row or row["status"] != "active" or job.get("_row_id") == old:
+            return
+        try:
+            await self.app.hoover.remove_row(old, by=f"user:{job['user_id']}", reason="fixed")
+        except (Transient, TelegramBadRequest) as e:
+            log.warning("talk: old sticker not deleted yet (%s)", type(e).__name__)
 
     # ---------------------------------------------------------------- handle
     async def on_text(self, msg: Message) -> None:
@@ -178,6 +294,8 @@ class Talk:
                 return "I can't do that for you."
             await app.dispatch_command(msg, CommandObject(prefix="/", command=command, args=None))
             return ""
+        if name == "fix_sticker":
+            return await self.fix(msg, args)
         word = BACKGROUND.get(args.get("background"))
         if name == "sticker_replied_media":        # exactly /steal: the whole album, or the one sent back
             await app.dispatch_command(msg, CommandObject(prefix="/", command="steal", args=word))
@@ -192,6 +310,13 @@ class Talk:
         if not jobs:
             return ("I don't see any photos, GIFs or videos from that stretch. Ones sent before I started "
                     "keeping track don't count; reply to one and ask.")
+        captioned = app.services.get("caption_job")
+        if args.get("captions") and captioned:
+            for job in jobs:
+                if word:
+                    apply_variant(job, word)
+                captioned(job, job.get("said") or "")
+            word = None          # already applied; applying it again would drop the caption's key
         queued = await app.steal_items(msg, jobs, word, "Stickers", force=False)
         if queued is None:
             return "I'm not allowed to add those right now."
@@ -210,5 +335,6 @@ def setup(app) -> None:
     router.message(F.text, talk.addressed)(talk.on_text)
     app.services["talk"] = talk
     app.shutdown(talk.close)
+    app.hooks.on("outcome", talk.replaced, owner="talk")
     app.status(lambda: f"talk: on ({talk.model}, up to {talk.total_cap} messages a day)")
     log.info("talk: on (%s)", talk.model)

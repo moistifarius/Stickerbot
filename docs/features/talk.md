@@ -8,6 +8,10 @@ message, with no conversation memory.
 ## What it can do
 - Sticker the photos, GIFs and videos posted recently in the chat (yours or everyone's, last N, up to 30). Removed stickers stay removed.
 - Sticker the message you reply to, and the rest of its album.
+- Fix a sticker: "you didnt include the caption", "make it say monday again", "keep the background". Reply to the
+  sticker, or it takes your newest. It redoes it from the original picture and removes the old one only after the
+  new one is in. You can fix your own; the owner can fix any. Words go on still pictures only, in capitals like
+  `/text`. "sticker these with their captions" writes each photo's posted caption on it.
 - `/help`, `/packs`, `/bestof`, `/grab`, `/undo`, `/remove`.
 - Otherwise it just answers in a line or two.
 
@@ -19,7 +23,8 @@ Permissions are those of the commands: a person who may not `/steal` cannot have
 ## What leaves the server
 The addressed message's text (first 1000 characters), the sender's role, the kind of message replied to and two
 counts. No pictures, names or ids. Messages that do not address the bot are never sent.
-The bot also keeps a local note (file reference and sender id) of each photo/GIF/video for 2 days (albums 90).
+The bot also keeps a local note (file reference, sender id and posted caption) of each photo/GIF/video for 2 days
+(albums 90). The caption is drawn by the bot itself and is not sent to the API.
 
 ## Limits
 `CHAT_DAILY_CAP=100` messages a day in total, `CHAT_USER_DAILY_CAP=30` per person; past that it reacts 🥱.

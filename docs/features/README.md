@@ -15,7 +15,7 @@ How a feature plugs in: see [../ARCHITECTURE.md](../ARCHITECTURE.md).
 | ignore (+ trolls) | built, not run live | Ignore lists, pause switch, capped troll lines |
 | quote | built, not run live | Quote stickers and `/text` captions |
 | cutout | built, not run live | Background removal for photos |
-| talk | built, never run against the real API | Ask for things in plain words |
+| talk | tried against the real API with a fake Telegram | Ask for things in plain words |
 | clip | built, not run live | Best 3 seconds of a video, `/clip` |
 | export | built, not run live | `/export` a pack as a zip |
 | gallery | built, not run live | Web gallery |

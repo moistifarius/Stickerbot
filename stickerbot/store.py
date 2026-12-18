@@ -567,6 +567,18 @@ class Store:
                                (chat_id, group_id))
         return [json.loads(r["job"]) for r in rows]
 
+    def noted(self, uid: str) -> dict | None:
+        """The newest note of the photo/GIF/video with this uid, if it is still kept."""
+        for r in self.db.execute("SELECT job FROM album_items ORDER BY ts DESC"):
+            job = json.loads(r["job"])
+            if job.get("uid") == uid:
+                return job
+        return None
+
+    def stickers_by_adder(self, user_id: int, since: float, limit: int) -> list:
+        return self.db.execute("SELECT * FROM stickers WHERE status='active' AND adder_id=? AND added_at>=? "
+                               "ORDER BY id DESC LIMIT ?", (user_id, since, limit)).fetchall()
+
     def recent_media(self, chat_id: int, since: float, by: int | None = None, limit: int = 30) -> list[dict]:
         """The newest photos/GIFs/videos noted in a chat since `since`, oldest first."""
         rows = self.db.execute("SELECT job FROM album_items WHERE chat_id=? AND ts>=? ORDER BY message_id DESC",
