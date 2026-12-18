@@ -79,11 +79,23 @@ class Talk:
             return self.app.role_of(msg.from_user.id) != "anyone"
         if msg.chat.id not in self.app.groups():
             return False
-        reply = msg.reply_to_message
-        if reply is not None and reply.from_user is not None and reply.from_user.id == self.app.bot.id:
+        if self.replies_to_us(msg.reply_to_message):
             return True
         name = (self.app.hoover.bot_username or "").lower()
         return bool(name) and re.search(rf"@{re.escape(name)}(?![A-Za-z0-9_])", text.lower()) is not None
+
+    def replies_to_us(self, reply: Message | None) -> bool:
+        """A reply to something the bot sent, or to a sticker from its packs however it got into the chat
+        (picked from inline search or the pack by a person, so the sender is not the bot)."""
+        if reply is None:
+            return False
+        me = self.app.bot.id
+        if reply.from_user is not None and reply.from_user.id == me:
+            return True
+        if reply.via_bot is not None and reply.via_bot.id == me:
+            return True
+        st = reply.sticker
+        return bool(st and st.set_name and self.app.hoover._is_own(st.set_name))
 
     def _spend(self, user_id: int) -> bool:
         """Count one request against today's caps. False when either is used up."""
@@ -279,10 +291,13 @@ class Talk:
         said = " ".join(b.text for b in response.content if b.type == "text").strip()[:MAX_REPLY]
         call = next((b for b in response.content if b.type == "tool_use"), None)
         if call is not None:
-            log.info("talk: action %s", call.name)
+            log.info("talk: action %s %s", call.name, {k: v for k, v in dict(call.input or {}).items() if k != "caption"})
             said = await self.act(msg, call.name, dict(call.input or {}), {t["name"] for t in tools})
         if said:
             await app.say(msg.chat.id, html.escape(said, quote=False), reply_to=msg.message_id)
+        elif call is None:
+            log.info("talk: the model sent no words and no action (%s)", response.stop_reason)
+            await app.react(msg.chat.id, msg.message_id, "🤷")
 
     async def act(self, msg: Message, name: str, args: dict, offered: set[str]) -> str:
         """Run one action. Returns what to say; '' when the action already answers (reaction, summary, reply)."""

@@ -382,3 +382,57 @@ def test_replying_to_an_unknown_video_fixes_nothing(tmp_path):
         assert "Which one" in said(t)[-1] and active(t)[0]["caption"] is None
 
     run(go())
+
+
+def from_the_bot(chat_id=GROUP, **payload):
+    """A message the bot itself sent (a sticker it posted), to be replied to."""
+    m = H.msg(user=OWNER, chat=chat_id, **payload)
+    m["from"] = {"id": 123456, "is_bot": True, "first_name": "bot", "username": "hooverbot"}
+    return m
+
+
+def test_a_reply_to_a_sticker_the_bot_sent_is_for_the_bot(tmp_path):
+    t, model = make(tmp_path)
+
+    async def go():
+        await t.h.start()
+        sent = from_the_bot(**sticker("botmade"))
+        await t.send(t.msg(user=FRIEND, text="you missed the other guy on the right", reply=sent))
+        assert len(model.calls) == 1 and said(t) == ["hi"]
+        # the same words as a reply to somebody else's sticker are nobody's business
+        await t.send(t.msg(user=FRIEND, text="you missed the other guy on the right",
+                           reply=t.msg(user=RANDO, **sticker("theirs"))))
+        assert len(model.calls) == 1
+
+    run(go())
+
+
+def test_a_reply_to_one_of_our_stickers_posted_by_a_person_is_for_the_bot(tmp_path):
+    t, model = make(tmp_path)
+
+    async def go():
+        await t.h.start()
+        ours = t.msg(user=RANDO, **sticker("fromourpack", set_name="stickies_1_by_hooverbot"))
+        await t.send(t.msg(user=FRIEND, text="you missed the other guy on the right", reply=ours))
+        assert len(model.calls) == 1
+        inline = t.msg(user=RANDO, via_bot={"id": 123456, "is_bot": True, "first_name": "b"},
+                       **sticker("viainline", set_name="someone_elses"))
+        await t.send(t.msg(user=FRIEND, text="you missed the other guy on the right", reply=inline))
+        assert len(model.calls) == 2
+        theirs = t.msg(user=RANDO, **sticker("theirs2", set_name="other_by_otherbot"))
+        await t.send(t.msg(user=FRIEND, text="you missed the other guy on the right", reply=theirs))
+        assert len(model.calls) == 2
+
+    run(go())
+
+
+def test_an_empty_answer_is_not_silent(tmp_path):
+    t, model = make(tmp_path)
+
+    async def go():
+        await t.h.start()
+        model.next = NS(stop_reason="end_turn", content=[])
+        m = await ask(t)
+        assert said(t) == [] and "🤷" in t.bot.reacts()
+
+    run(go())
