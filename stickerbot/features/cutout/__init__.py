@@ -184,7 +184,7 @@ class Cutout:
         note, out, reason = "cut", None, ""
         try:
             hard = max(1.0, HOOK_LIMIT - CLEAN_RESERVE - (loop.time() - started))
-            out = await asyncio.wait_for(self._run(prep, t, opened), hard)   # the hook-level timeout must never fire
+            out = await asyncio.wait_for(self._run(prep, t, opened, job.get("look")), hard)   # the hook-level timeout must never fire
         except Uncut as e:
             note, reason = "uncut:" + e.reason, e.reason
             log.info("cutout job=%s %s (%s)", job.get("_id"), note, e.detail)
@@ -263,8 +263,19 @@ class Cutout:
         if force and note != "cut":
             raise HookAbort(self._refusal(reason))
 
-    async def _run(self, prep, t, opened) -> bytes:
+    async def _run(self, prep, t, opened, look: str | None = None) -> bytes:
         raw = await self.comfy.cut(prep.png, t, budget=self.budget, opened=opened)
+        if look:
+            # The model picks the main subject. Shown only a part of the picture it picks whoever is there.
+            parts = []
+            for box in image.regions(prep.size, look):
+                if not await self.comfy.cleanup(t, budget=10.0):
+                    raise Uncut("failed", "cleanup between parts")
+                new = Ticket.new(self.app.rng)
+                t.id, t.files = new.id, new.files
+                png = await asyncio.to_thread(image.part, prep.png, box)
+                parts.append((box, await self.comfy.cut(png, t, budget=self.budget, opened=opened)))
+            raw = await asyncio.to_thread(image.merge, prep.png, raw, parts)
         return await asyncio.to_thread(image.finish, raw, prep.size)
 
     @staticmethod

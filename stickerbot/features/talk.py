@@ -32,13 +32,14 @@ MAX_REPLY = 600
 MAX_ITEMS = 30             # media taken in one request
 MAX_MINUTES = 24 * 60
 MAX_FIX = 10               # stickers redone in one request
-BACKGROUND = {"default": None, "cut": "cut", "keep": "raw"}
+BACKGROUND = {"default": None, "cut": "cut", "keep": "raw", "cut_find_all": "all", "cut_find_left": "left",
+              "cut_find_right": "right"}
 COMMANDS = ("help", "packs", "bestof", "grab", "undo", "remove")
 
 SYSTEM = """You are Stickerbot, the Telegram bot that runs a friend group's sticker packs. Someone is talking to you.
 Stickers posted in the group are filed into the packs automatically; photos, GIFs and videos are only turned into \
 stickers when somebody asks, or when sent to you in a direct message.
-If they say a sticker is wrong (missing its caption or words, text cut off, background that should stay or go), \
+If they say a sticker is wrong (missing its caption or words, text cut off, background that should stay or go, somebody missed by the cutout), \
 that is fix_sticker, if you have it.
 If the message asks for something one of your tools does, call that one tool. Otherwise answer in one or two short, \
 casual sentences of plain text (no Markdown). You can only do what your tools do: if asked for anything else, or for a tool you were not given \
@@ -54,7 +55,9 @@ def _tool(name: str, description: str, properties: dict) -> dict:
 
 
 BG = {"type": "string", "enum": list(BACKGROUND),
-      "description": "cut = remove the background, keep = leave it, default = they did not say"}
+      "description": "cut = remove the background, keep = leave it, default = they did not say. "
+                     "The cutout missed a person or thing that should be in the sticker: cut_find_left or "
+                     "cut_find_right when they say which side of the picture, else cut_find_all"}
 
 
 class Talk:
@@ -218,10 +221,13 @@ class Talk:
                          "uid": "m:" + row["pack_uid"], "cutout": "off"}
             job = {k: v for k, v in noted.items() if k not in ("by", "said")}
             job["emoji"] = row["emoji"]
+            before = re.search(r"cut=(0|all|left|right)\b", source)
             if word:
-                apply_variant(job, word)
-            elif "cut=0" in source:
-                apply_variant(job, "raw")
+                if not apply_variant(job, word):
+                    problem = "I can only look for missed people in photos."
+                    continue
+            elif before:                             # keep what an earlier fix did to the background
+                apply_variant(job, "raw" if before[1] == "0" else before[1])
             words = (given or noted.get("said") or row["caption"] or "") if add_words else ""
             if not words and "#text=" in source:    # it already had words: keep them
                 words = row["caption"] or ""

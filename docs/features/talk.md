@@ -12,6 +12,8 @@ message, with no conversation memory.
   sticker, or it takes your newest. It redoes it from the original picture and removes the old one only after the
   new one is in. You can fix your own; the owner can fix any. Words go on still pictures only, in capitals like
   `/text`. "sticker these with their captions" writes each photo's posted caption on it.
+- "you missed the other guy on the right": the cutout model only picks the main subject, so the bot shows it that half of
+  the photo by itself (or both halves and the middle if no side is given) and merges what it finds. Photos only.
 - `/help`, `/packs`, `/bestof`, `/grab`, `/undo`, `/remove`.
 - Otherwise it just answers in a line or two.
 

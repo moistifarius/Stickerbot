@@ -200,7 +200,8 @@ def setup(app) -> None:
         if not words or job.get("kind") != "media" or job.get("media") not in ("photo", "image"):
             return False
         h = hashlib.sha256(words.encode("utf-8")).hexdigest()[:12]
-        variant = f"text={pos}:{h}" + (";cut=0" if job.get("cutout") == "off" else "")
+        variant = f"text={pos}:{h}" + (";cut=0" if job.get("cutout") == "off" else
+                                           f";cut={job['look']}" if job.get("look") else "")
         job.update(uid=f"{job['uid'].split('#')[0]}#{variant}", variant=variant, caption=words,
                    text={"text": words, "pos": pos})
         return True

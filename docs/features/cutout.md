@@ -62,3 +62,8 @@ PreviewImage (temp folder). The InvertMask node is required: RemoveBackground re
 Only one request of ours is ever in ComfyUI's queue, and a cut holds the bot's single worker for at most the
 time budget. The cut also runs under a hard deadline of the hook limit minus 15 s, enforced inside the hook, so the
 hook layer's own (fail-open) timeout never fires: a stall ends as `uncut:timeout` (refused with `/steal cut`).
+
+## Somebody was missed
+`/steal right`, `/steal left` or `/steal all` on a photo looks again for people the cutout dropped: the model also gets
+that half (or both halves and the middle) as a picture of its own, and everything it finds is merged into one cutout.
+It takes about 3 seconds more per part. Only on request, because on ordinary photos it would also keep furniture.

@@ -93,13 +93,16 @@ def media_job(msg: Message) -> dict | None:
     return None
 
 
-VARIANTS = {"raw": ("off", "#cut=0"), "cut": ("force", "#cut=1")}
+VARIANTS = {"raw": ("off", "#cut=0"), "cut": ("force", "#cut=1"),
+            # look again for people the cutout missed: everywhere, or on one side (still pictures only)
+            "all": ("force", "#cut=all"), "left": ("force", "#cut=left"), "right": ("force", "#cut=right")}
+LOOKS = ("all", "left", "right")
 
 
 def split_variant(caption: str | None) -> tuple[str | None, str | None]:
     """A leading `raw` or `cut` word of a DM caption -> (variant, caption without it)."""
     parts = (caption or "").split(None, 1)
-    if parts and parts[0].lower() in VARIANTS:
+    if parts and parts[0].lower() in ("raw", "cut"):       # "right on!" is a caption, not an order
         return parts[0].lower(), (parts[1].strip() if len(parts) > 1 else "") or None
     return None, caption
 
@@ -109,8 +112,11 @@ def apply_variant(job: dict, variant: str | None) -> bool:
     so the uncut and the cut version of one photo are different stickers. False for anything else."""
     if variant not in VARIANTS or job.get("kind") != "media" or job.get("media") not in ("photo", "image", "gif", "video"):
         return False
+    if variant in LOOKS and job.get("media") not in ("photo", "image"):
+        return False
     mode, suffix = VARIANTS[variant]
     job["cutout"] = mode
+    job["look"] = variant if variant in LOOKS else None
     job["uid"] = job["uid"].split("#")[0] + suffix
     return True
 
@@ -356,7 +362,7 @@ def build_app(cfg: Config, bot: Bot, store: Store, clock: Clock | None = None,
             await app.respond(msg, "I only saw one item of that album (it was posted before I could "
                                    "track albums), so I'm taking just this one.")
         if word in VARIANTS and not apply_variant(job, word):
-            await app.respond(msg, "raw and cut only work on photos, GIFs and videos.")
+            await app.respond(msg, "raw and cut work on photos, GIFs and videos; all, left and right only on photos.")
             return
         if store.is_seen(job["uid"]):
             await app.respond(msg, "Already got that one 👌", output=False)

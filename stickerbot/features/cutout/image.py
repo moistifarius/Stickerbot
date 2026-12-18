@@ -4,7 +4,7 @@ from __future__ import annotations
 import io
 from dataclasses import dataclass
 
-from PIL import Image, ImageFilter, ImageOps
+from PIL import Image, ImageChops, ImageFilter, ImageOps
 
 MAX_SIDE = 1024
 MAX_PIXELS = 64_000_000
@@ -100,4 +100,41 @@ def finish(result: bytes, size: tuple[int, int]) -> bytes:
     out.info = {}
     buf = io.BytesIO()
     out.save(buf, "PNG", compress_level=1)
+    return buf.getvalue()
+
+
+def regions(size: tuple[int, int], look: str) -> list[tuple[int, int, int, int]]:
+    """Parts of the picture to look at again: the named half, or both halves and the middle."""
+    w, h = size
+    spans = {"left": [(0, .5)], "right": [(.5, 1)]}.get(look, [(0, .5), (.5, 1), (.25, .75)])
+    return [(round(a * w), 0, round(b * w), h) for a, b in spans]
+
+
+def part(png: bytes, box: tuple[int, int, int, int]) -> bytes:
+    buf = io.BytesIO()
+    Image.open(io.BytesIO(png)).convert("RGB").crop(box).save(buf, "PNG", compress_level=1)
+    return buf.getvalue()
+
+
+def merge(png: bytes, whole: bytes, parts: list[tuple[tuple[int, int, int, int], bytes]]) -> bytes:
+    """The original picture with everything that was cut out in the whole or in any part of it."""
+    try:
+        src = Image.open(io.BytesIO(png)).convert("RGB")
+        alpha = Image.open(io.BytesIO(whole)).convert("RGBA").getchannel("A")
+        if alpha.size != src.size:
+            raise BadResult("size")
+        for box, data in parts:
+            a = Image.open(io.BytesIO(data)).convert("RGBA").getchannel("A")
+            if a.size != (box[2] - box[0], box[3] - box[1]):
+                raise BadResult("part size")
+            if sum(a.histogram()[ALPHA_FG:]) / (a.width * a.height) > MASK_MAX:
+                continue                         # "everything" means it found no subject there
+            alpha.paste(ImageChops.lighter(alpha.crop(box), a), box)
+    except BadResult:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise BadResult(type(e).__name__) from e
+    src.putalpha(alpha)
+    buf = io.BytesIO()
+    src.save(buf, "PNG", compress_level=1)
     return buf.getvalue()

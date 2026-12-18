@@ -395,3 +395,40 @@ def test_gif_goes_in_uncut_when_no_subject_is_found(tmp_path):
             await rig.t.drain()
             assert rig.row("m:g3") is not None and rig.c.counts["uncut:mask"] == 1
     run(go())
+
+
+def _png(size, boxes=(), mode="RGBA"):
+    im = Image.new(mode, size, (200, 200, 200, 0) if mode == "RGBA" else (200, 200, 200))
+    for b in boxes:
+        im.paste((200, 200, 200, 255), b)
+    buf = io.BytesIO()
+    im.save(buf, "PNG")
+    return buf.getvalue()
+
+
+def test_merge_adds_what_a_part_found_and_skips_a_part_that_is_all_subject():
+    from stickerbot.features.cutout import image
+    src, whole = _png((100, 100), mode="RGB"), _png((100, 100), [(0, 20, 40, 100)])
+    [right] = image.regions((100, 100), "right")
+    found = image.merge(src, whole, [(right, _png((50, 100), [(20, 20, 40, 100)]))])
+    a = Image.open(io.BytesIO(found)).getchannel("A")
+    assert (a.getpixel((10, 50)), a.getpixel((80, 50)), a.getpixel((55, 50)), a.getpixel((10, 5))) == (255, 255, 0, 0)
+    same = image.merge(src, whole, [(right, _png((50, 100), [(0, 0, 50, 100)]))])
+    assert Image.open(io.BytesIO(same)).getchannel("A").getpixel((80, 50)) == 0
+    assert len(image.regions((100, 100), "all")) == 3
+
+
+def test_steal_right_looks_again_and_scrubs_every_part(tmp_path):
+    async def body(r):
+        await r.steal("right")
+        await r.t.drain(advance=True)
+        assert r.row("m:ph1#cut=right")["status"] == "active"
+        assert len(r.fake.prompts) == 2
+        assert all(v == comfy.BLANK_PNG for v in r.fake.files.values()) and not r.fake.history
+    go(tmp_path, body)
+
+
+def test_a_dm_caption_starting_with_right_is_just_a_caption():
+    from stickerbot.bot import split_variant
+    assert split_variant("right on brother") == (None, "right on brother")
+    assert split_variant("cut this") == ("cut", "this")

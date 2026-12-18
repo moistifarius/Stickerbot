@@ -436,3 +436,27 @@ def test_an_empty_answer_is_not_silent(tmp_path):
         assert said(t) == [] and "🤷" in t.bot.reacts()
 
     run(go())
+
+
+def test_somebody_missed_on_the_right_is_looked_for_and_survives_a_later_caption(tmp_path):
+    from support_cutout import FakeComfy
+
+    async def go():
+        comfy = await FakeComfy("ok").start()
+        t, model = make_captions(tmp_path, COMFYUI_URL=comfy.url)
+        await t.h.start()
+        await posted_with_caption(t, model)
+        before = len(comfy.prompts)
+        model.next = fix(add=False, background="cut_find_right")
+        await ask(t, words="@hooverbot you missed the other guy on the right")
+        await t.drain()
+        jobs = t.store.db.execute("SELECT source_uid FROM stickers ORDER BY id").fetchall()
+        assert len(comfy.prompts) == before + 2
+        model.next = fix()
+        await ask(t)
+        await t.drain()
+        assert len(comfy.prompts) == before + 4 and len(active(t)) == 1
+        assert active(t)[0]["source_uid"].endswith(";cut=right") and jobs
+        await comfy.stop()
+
+    run(go())
